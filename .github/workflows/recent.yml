@@ -1,0 +1,40 @@
+name: Recent releases
+
+# MusicBrainz publishes a full dump twice a week. Within a day of each, the releases it gained since the base
+# index are published as recent.db on top of the latest base index, which is rebuilt by hand (see the README).
+on:
+  schedule:
+    - cron: "30 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  recent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for a new dump
+        id: dump
+        run: python3 build/release.py pending >> "$GITHUB_OUTPUT"
+      - name: Make room and install tools
+        if: steps.dump.outputs.dump
+        run: |
+          # The dump's tables and the base index take about 20 GB.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -yq lbzip2 brotli
+          df -h /
+      - name: Build and publish
+        if: steps.dump.outputs.dump
+        run: |
+          work="$RUNNER_TEMP/work"
+          python3 build/dump.py "$work" recent "${{ steps.dump.outputs.dump }}"
+          python3 build/release.py fetch-base "$work"
+          python3 build/recent.py "$work"
+          python3 build/release.py publish "$work" recent

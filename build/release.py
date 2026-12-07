@@ -1,0 +1,152 @@
+"""Publishes index releases, and fetches the latest release's base files for a recent build.
+
+usage: release.py pending
+       release.py fetch-base <work-dir>
+       release.py publish <work-dir> base|recent [long-tail-quality]
+pending prints dump=<name> when MusicBrainz has a dump newer than the latest release was built from.
+fetch-base unpacks the latest release's base files, index.db and long-tail.db, into <work-dir>/base.
+publish compresses <work-dir>/out's files, checks them, writes manifest-<FORMAT>.json and creates a release
+named after the dump in <work-dir>/mbdump/DUMP. A base release has index.db and long-tail.db (the long tail
+at quality 9 unless given; 5 is about 25 times faster for about 9% more). A recent release has recent.db and
+refers to the latest release's base files, which Sockseek then keeps. Needs brotli, curl, and gh signed in.
+"""
+import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+from dump import latest
+from layout import FORMAT, log
+
+REPO = "fiso64/sockseek-search-index"
+DOWNLOADS = f"https://github.com/{REPO}/releases"
+BASE_FILES = ("index.db", "long-tail.db")
+# Searches a base index must answer: (table, text, title, artist) with the release among the first matches.
+KNOWN = [("artist", "radiohead", None, "Radiohead"), ("album", "ok computer", "OK Computer", "Radiohead"),
+         ("track", "bohemian rhapsody", "Bohemian Rhapsody", "Queen")]
+
+
+def manifest():
+    """The latest release's manifest, or None before the first release of this format."""
+    try:
+        with urllib.request.urlopen(f"{DOWNLOADS}/latest/download/manifest-{FORMAT}.json", timeout=60) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+
+
+def sha256(stream):
+    digest = hashlib.sha256()
+    while chunk := stream.read(1 << 20):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pending():
+    current, dump = manifest(), latest()
+    if current is None or current["musicbrainz"] < dump:
+        print(f"dump={dump}")
+
+
+def fetch_base(work):
+    os.makedirs(os.path.join(work, "base"), exist_ok=True)
+    for file in manifest()["files"]:
+        if file["name"] not in BASE_FILES:
+            continue
+        path = os.path.join(work, "base", file["name"])
+        with open(path, "wb") as output:
+            download = subprocess.Popen(["curl", "-sSfL", "--retry", "5", f"{DOWNLOADS}/download/{file['release']}/{file['asset']}"],
+                                        stdout=subprocess.PIPE)
+            subprocess.run(["brotli", "-dc"], stdin=download.stdout, stdout=output, check=True)
+            if download.wait():
+                sys.exit(f"Could not download {file['asset']} of {file['release']}")
+        with open(path, "rb") as unpacked:
+            if sha256(unpacked) != file["sha256"]:
+                sys.exit(f"{file['name']} of {file['release']} does not match its checksum")
+        log(f"{file['name']} of {file['release']}: {os.path.getsize(path):,} bytes")
+
+
+def check_known(path):
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    for table, text, title, artist in KNOWN:
+        match = " ".join(f'"{word}"' for word in text.split())
+        if table == "artist":
+            found = db.execute("SELECT t.name FROM artist_fts f JOIN artist t ON t.rank = f.rowid "
+                               "WHERE artist_fts MATCH ? ORDER BY f.rowid LIMIT 1", (match,)).fetchall()
+            ok = found == [(artist,)]
+        else:
+            found = db.execute(f"SELECT t.title, c.name FROM {table}_fts f JOIN {table} t ON t.rank = f.rowid "
+                               f"JOIN credit c ON c.id = t.credit WHERE {table}_fts MATCH ? ORDER BY f.rowid LIMIT 20", (match,)).fetchall()
+            ok = (title, artist) in found
+        if not ok:
+            sys.exit(f"{os.path.basename(path)}: searching {table}s for '{text}' finds {found[:5]}")
+
+
+def check(work, build, previous):
+    out = os.path.join(work, "out")
+    if build == "base":
+        check_known(os.path.join(out, "index.db"))
+        # A dump that lost or gained much is more likely broken than real.
+        for file in (previous or {}).get("files", []):
+            if file["name"] in BASE_FILES and not 0.8 <= os.path.getsize(os.path.join(out, file["name"])) / file["diskBytes"] <= 1.25:
+                sys.exit(f"{file['name']} is {os.path.getsize(os.path.join(out, file['name'])):,} bytes; it was {file['diskBytes']:,}")
+    else:
+        db = sqlite3.connect(f"file:{os.path.join(out, 'recent.db')}?mode=ro", uri=True)
+        albums = db.execute("SELECT count(*) FROM album").fetchone()[0]
+        if not 0 < albums <= 200_000:
+            sys.exit(f"recent.db has {albums:,} albums")
+
+
+def compress(work, tag, name, index, quality):
+    path, packed = os.path.join(work, "out", name), os.path.join(work, "release", name + ".br")
+    with open(path, "rb") as file:
+        checksum = sha256(file)
+    log(f"compressing {name} ({os.path.getsize(path):,} bytes) at quality {quality}")
+    subprocess.run(["brotli", "-q", str(quality), "-w", "24", "-f", "-o", packed, path], check=True)
+    # Sockseek checks the unpacked file against the manifest; check it here first.
+    with subprocess.Popen(["brotli", "-dc", packed], stdout=subprocess.PIPE) as unpack:
+        unpacked = sha256(unpack.stdout)
+    if unpack.returncode != 0 or unpacked != checksum:
+        sys.exit(f"{packed} does not unpack to {name}")
+    log(f"{name}.br: {os.path.getsize(packed):,} bytes")
+    return {"name": name, "index": index, "release": tag, "asset": name + ".br",
+            "downloadBytes": os.path.getsize(packed), "diskBytes": os.path.getsize(path), "sha256": checksum}
+
+
+def publish(work, build, long_tail_quality):
+    with open(os.path.join(work, "mbdump", "DUMP")) as file:
+        dump = file.read().strip()
+    previous = manifest()
+    check(work, build, previous)
+    existing = set(subprocess.run(["gh", "release", "list", "--repo", REPO, "--limit", "1000", "--json", "tagName", "--jq", ".[].tagName"],
+                                  check=True, capture_output=True, text=True).stdout.split())
+    # Named after the dump's date; a second release from one dump gets a number.
+    tag = date = f"{dump[:4]}-{dump[4:6]}-{dump[6:8]}"
+    number = 1
+    while tag in existing:
+        number += 1
+        tag = f"{date}.{number}"
+    os.makedirs(os.path.join(work, "release"), exist_ok=True)
+    if build == "base":
+        with ThreadPoolExecutor(2) as pool:
+            files = list(pool.map(lambda file: compress(work, tag, *file), [("index.db", "standard", 9), ("long-tail.db", "full", long_tail_quality)]))
+        notes = f"Built from MusicBrainz dump {dump} and ListenBrainz listener counts."
+    else:
+        base = [file for file in previous["files"] if file["name"] in BASE_FILES]
+        files = base + [compress(work, tag, "recent.db", "standard", 9)]
+        notes = f"Releases added to MusicBrainz up to dump {dump}, on top of the base index of {base[0]['release']}."
+    with open(os.path.join(work, "release", f"manifest-{FORMAT}.json"), "w") as file:
+        json.dump({"version": tag, "musicbrainz": dump, "files": files}, file, indent=2)
+    assets = [os.path.join(work, "release", name) for name in [f"manifest-{FORMAT}.json", *(f["asset"] for f in files if f["release"] == tag)]]
+    subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--title", f"Search index {tag}", "--notes", notes], check=True)
+    log(f"published {tag}")
+
+
+if __name__ == "__main__":
+    command = sys.argv[1]
+    if command == "pending":
+        pending()
+    elif command == "fetch-base":
+        fetch_base(sys.argv[2])
+    else:
+        publish(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 9)

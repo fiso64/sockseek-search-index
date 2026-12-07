@@ -1,0 +1,178 @@
+"""recent.db: the albums, tracks and artists MusicBrainz gained since the base index was built, so a new
+release is suggested days after it is added rather than at the next base build.
+
+usage: recent.py <work-dir>
+Reads <work-dir>/mbdump (dump.py <work-dir> recent) and the base index's files in <work-dir>/base
+(release.py fetch-base); writes <work-dir>/out/recent.db, in the base files' layout. A release is new when
+its release group is in no base file. Nobody has listened to a new release yet: it ranks as a share of its
+best known artist's listeners, so a well known artist's new album comes first. Covers are left to Deezer's
+search, as the dump's links and the Cover Art Archive's own dump are not read.
+"""
+import os, sqlite3, sys, uuid
+
+import layout
+from dump import rows
+from layout import log
+
+# A new album ranks as if a quarter of its artist's listeners had heard it, a new song as if a tenth had.
+ALBUM_SHARE, TRACK_SHARE = 4, 10
+work = sys.argv[1]
+mbdump = os.path.join(work, "mbdump")
+bases = [os.path.join(work, "base", name) for name in ("index.db", "long-tail.db")]
+
+
+def table(name):
+    return os.path.join(mbdump, name)
+
+
+def load(db, name, columns, values):
+    db.execute(f"CREATE TABLE {name} ({columns})")
+    db.executemany(f"INSERT INTO {name} VALUES ({','.join('?' * len(columns.split(',')))})", values)
+    return db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+
+
+def stage(db):
+    """The dump's rows about new release groups, found from the groups outwards."""
+    known = set()
+    for base in bases:
+        with sqlite3.connect(f"file:{base}?mode=ro", uri=True) as source:
+            known.update(mbid for (mbid,) in source.execute("SELECT mbid FROM album"))
+    log(f"base albums: {len(known):,}")
+    groups = load(db, "release_group", "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, ac INT, type INT",
+                  rows(table("release_group"), [0, 1, 2, 3, 4], lambda p: uuid.UUID(p[1]).bytes not in known))
+    log(f"new release groups: {groups:,}")
+    if groups > len(known) / 10:
+        sys.exit(f"{groups:,} of the dump's release groups are not in the base index: is it the right base?")
+    new = {id for (id,) in db.execute("SELECT id FROM release_group")}
+    load(db, "release", "id INTEGER PRIMARY KEY, rg INT, status INT", rows(table("release"), [0, 4, 5], lambda p: int(p[4]) in new))
+    releases = {id for (id,) in db.execute("SELECT id FROM release")}
+    load(db, "release_year", "release INT, year INT",
+         [*rows(table("release_country"), [0, 2], lambda p: int(p[0]) in releases),
+          *rows(table("release_unknown_country"), [0, 1], lambda p: int(p[0]) in releases)])
+    load(db, "medium", "id INTEGER PRIMARY KEY, release INT, track_count INT", rows(table("medium"), [0, 1, 7], lambda p: int(p[1]) in releases))
+    mediums = {id for (id,) in db.execute("SELECT id FROM medium")}
+    load(db, "track", "recording INT, medium INT", rows(table("track"), [2, 3], lambda p: int(p[3]) in mediums))
+    recordings = {id for (id,) in db.execute("SELECT recording FROM track")}
+    load(db, "recording", "id INTEGER PRIMARY KEY, name TEXT, ac INT, length INT",
+         rows(table("recording"), [0, 2, 3, 4], lambda p: int(p[0]) in recordings and p[8] == "f"))
+    load(db, "release_group_primary_type", "id INTEGER PRIMARY KEY, name TEXT", rows(table("release_group_primary_type"), [0, 1]))
+    load(db, "release_group_secondary_type", "id INTEGER PRIMARY KEY, name TEXT", rows(table("release_group_secondary_type"), [0, 1]))
+    load(db, "release_group_secondary_type_join", "rg INT, st INT",
+         rows(table("release_group_secondary_type_join"), [0, 1], lambda p: int(p[0]) in new))
+    credits = {ac for (ac,) in db.execute("SELECT ac FROM release_group UNION SELECT ac FROM recording")}
+    load(db, "artist_credit", "id INTEGER PRIMARY KEY, name TEXT", rows(table("artist_credit"), [0, 1], lambda p: int(p[0]) in credits))
+    load(db, "artist_credit_name", "ac INT, artist INT", rows(table("artist_credit_name"), [0, 2], lambda p: int(p[0]) in credits))
+    artists = {artist for (artist,) in db.execute("SELECT artist FROM artist_credit_name")}
+    load(db, "artist", "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, comment TEXT",
+         rows(table("artist"), [0, 1, 2, 13], lambda p: int(p[0]) in artists))
+    log(f"new releases: {len(releases):,}, recordings: {len(recordings):,}, artists: {len(artists):,}")
+
+
+def rank(db):
+    """The new albums, songs and artists, with their estimated listeners, as the base build ranks them."""
+    for number, base in enumerate(bases):
+        db.execute(f"ATTACH '{base}' AS base{number}")
+    db.executescript(f"""
+        CREATE INDEX release_rg ON release(rg);
+        CREATE INDEX medium_release ON medium(release);
+        CREATE INDEX track_medium ON track(medium);
+        CREATE INDEX credit_name_ac ON artist_credit_name(ac);
+        CREATE TABLE first_year AS SELECT release, min(year) AS year FROM release_year WHERE year IS NOT NULL GROUP BY release;
+        -- An artist is as well known as the base index says; a credit as its best known artist.
+        CREATE TABLE known_artist AS
+            SELECT a.id, max(b.listeners) AS listeners FROM artist a JOIN (
+                SELECT name, comment, listeners FROM base0.artist UNION ALL SELECT name, comment, listeners FROM base1.artist) b
+            ON b.name = a.name AND b.comment IS nullif(a.comment, '') GROUP BY a.id;
+        CREATE TABLE credit_listeners AS
+            SELECT n.ac, max(coalesce(k.listeners, 0)) AS listeners FROM artist_credit_name n
+            LEFT JOIN known_artist k ON k.id = n.artist GROUP BY n.ac;
+        CREATE TABLE release_tracks AS SELECT release, sum(track_count) AS tracks FROM medium GROUP BY release;
+        CREATE TABLE counts AS
+            SELECT r.rg, t.tracks, count(*) AS n FROM release r JOIN release_tracks t ON t.release = r.id GROUP BY r.rg, t.tracks;
+        CREATE TABLE new_album AS
+            SELECT g.id, g.gid, g.ac, g.name AS title, c.name AS artist, g.type, x.secondary, s.bootleg, s.year, t.min_tracks, t.max_tracks,
+                   coalesce(l.listeners, 0) / {ALBUM_SHARE} AS listeners
+            FROM release_group g JOIN artist_credit c ON c.id = g.ac
+            JOIN (SELECT r.rg, min(coalesce(r.status, 0) = 3) AS bootleg, min(y.year) AS year
+                  FROM release r LEFT JOIN first_year y ON y.release = r.id GROUP BY r.rg) s ON s.rg = g.id
+            LEFT JOIN (SELECT rg, min(tracks) AS min_tracks, max(tracks) AS max_tracks FROM (
+                    SELECT rg, tracks, n, sum(n) OVER (PARTITION BY rg) AS total,
+                           row_number() OVER (PARTITION BY rg ORDER BY n DESC, tracks) AS number FROM counts)
+                WHERE number = 1 OR n * 10 >= total GROUP BY rg) t ON t.rg = g.id
+            LEFT JOIN (SELECT j.rg, group_concat(t.name, '+') AS secondary FROM release_group_secondary_type_join j
+                       JOIN release_group_secondary_type t ON t.id = j.st GROUP BY j.rg) x ON x.rg = g.id
+            LEFT JOIN credit_listeners l ON l.ac = g.ac;
+        -- A song's album is its first new one, an official studio album where there is one.
+        CREATE TABLE song_album AS
+            SELECT recording, rg, year FROM (
+                SELECT t.recording, r.rg, y.year, row_number() OVER (PARTITION BY t.recording ORDER BY
+                    coalesce(r.status, 0) != 1, CASE g.type WHEN 1 THEN 0 WHEN 3 THEN 1 WHEN 2 THEN 2 ELSE 3 END,
+                    x.rg IS NOT NULL, y.year IS NULL, y.year, g.id) AS number
+                FROM track t JOIN medium m ON m.id = t.medium JOIN release r ON r.id = m.release JOIN release_group g ON g.id = r.rg
+                LEFT JOIN first_year y ON y.release = r.id
+                LEFT JOIN (SELECT DISTINCT rg FROM release_group_secondary_type_join) x ON x.rg = g.id)
+            WHERE number = 1;
+        -- One song per artist and title, unless the base index has it already, as a new compilation's songs mostly are.
+        CREATE TABLE new_song AS
+            SELECT r.id AS recording, r.ac, r.name AS title, c.name AS artist, r.length, s.rg, s.year,
+                   coalesce(l.listeners, 0) / {TRACK_SHARE} AS listeners, lower(c.name) || char(10) || lower(r.name) AS song
+            FROM recording r JOIN artist_credit c ON c.id = r.ac JOIN song_album s ON s.recording = r.id
+            LEFT JOIN credit_listeners l ON l.ac = r.ac
+            GROUP BY lower(c.name), lower(r.name);
+        CREATE INDEX new_song_song ON new_song(song);
+        DELETE FROM new_song WHERE song IN (
+            SELECT lower(c.name) || char(10) || lower(t.title) FROM base0.track t JOIN base0.credit c ON c.id = t.credit
+            WHERE lower(c.name) || char(10) || lower(t.title) IN (SELECT song FROM new_song)
+            UNION ALL
+            SELECT lower(c.name) || char(10) || lower(t.title) FROM base1.track t JOIN base1.credit c ON c.id = t.credit
+            WHERE lower(c.name) || char(10) || lower(t.title) IN (SELECT song FROM new_song));
+        -- The new albums' and songs' artists the base index does not know by name; Various Artists and special
+        -- purpose artists such as [unknown] name nobody.
+        CREATE TABLE new_artist AS
+            SELECT a.id, a.gid, a.name, nullif(a.comment, '') AS comment FROM artist a
+            WHERE a.id != 1 AND a.name NOT LIKE '[%]' AND a.id NOT IN (SELECT id FROM known_artist)
+            AND a.id IN (SELECT artist FROM artist_credit_name WHERE ac IN (SELECT ac FROM new_album UNION SELECT ac FROM new_song));
+    """)
+    log(f"new albums, songs and artists: {[db.execute(f'SELECT count(*) FROM new_{kind}').fetchone()[0] for kind in ('album', 'song', 'artist')]}")
+
+
+def pack(staged, path):
+    db = layout.create(path)
+    db.execute(f"ATTACH '{staged}' AS s")
+    db.executescript("""
+        INSERT INTO credit (name) SELECT artist FROM (SELECT artist, listeners FROM s.new_album UNION ALL SELECT artist, listeners FROM s.new_song)
+            GROUP BY artist ORDER BY max(listeners) DESC;
+        CREATE INDEX credit_name ON credit(name);
+        INSERT INTO album_type SELECT id, name FROM s.release_group_primary_type;
+        INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid)
+            SELECT a.title, c.id, a.year, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners, unhex(replace(a.gid, '-', ''))
+            FROM s.new_album a JOIN credit c ON c.name = a.artist ORDER BY a.listeners DESC, a.id;
+        INSERT INTO artist (name, comment, listeners, mbid)
+            SELECT name, comment, 0, unhex(replace(gid, '-', '')) FROM s.new_artist ORDER BY id;
+        CREATE INDEX album_mbid ON album(mbid);
+        INSERT INTO track (title, credit, year, album, length, shorter, longer, listeners)
+            SELECT t.title, c.id, t.year, al.rank, round(t.length / 1000.0), 0, 0, t.listeners
+            FROM s.new_song t JOIN credit c ON c.name = t.artist
+            LEFT JOIN s.release_group g ON g.id = t.rg LEFT JOIN album al ON al.mbid = unhex(replace(g.gid, '-', ''))
+            ORDER BY t.listeners DESC, t.recording;
+        DROP INDEX album_mbid;
+        DROP INDEX credit_name;
+    """)
+    layout.fill(db, "album", "SELECT a.rank, c.name, a.title FROM album a JOIN credit c ON c.id = a.credit ORDER BY a.rank")
+    layout.fill(db, "artist", "SELECT rank, name, '' FROM artist ORDER BY rank")
+    layout.fill(db, "track", "SELECT t.rank, c.name, t.title FROM track t JOIN credit c ON c.id = t.credit ORDER BY t.rank")
+    layout.finish(db, path)
+
+
+staged = os.path.join(work, "recent-staging.db")
+if os.path.exists(staged):
+    os.remove(staged)
+db = sqlite3.connect(staged)
+db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-1000000;")
+stage(db)
+rank(db)
+db.commit()
+db.close()
+os.makedirs(os.path.join(work, "out"), exist_ok=True)
+pack(staged, os.path.join(work, "out", "recent.db"))
+os.remove(staged)
