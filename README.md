@@ -16,6 +16,19 @@ Each release has a `manifest-<format>.json` that lists the index files, each wit
 
 `build/layout.py` describes the files. Change `FORMAT` there, and the format Sockseek reads, whenever the files or the manifest change in a way Sockseek must know about.
 
+## When a build stops
+
+A build stops before publishing anything when the data looks wrong:
+
+- **Schema change.** A MusicBrainz dump of another schema than `dump.SCHEMA`, or a table row with another number of columns. The builds read columns by position: check those they read against MusicBrainz's `admin/sql/CreateTables.sql`, then update `dump.SCHEMA` and `dump.COLUMNS`.
+- **Doubtful rows.** A built file whose tables differ from `layout.SCHEMA`, or with rows `layout.CHECKS` doubts: missing titles, broken links, implausible years or lengths.
+- **Base out of range.** A base index that cannot find a few well known releases, or whose files grew or shrank by more than a fifth.
+- **Wrong base.** A recent build that finds more than a tenth of MusicBrainz's albums new, which means it read the wrong base.
+
+A failed scheduled run is reported by GitHub's usual workflow failure notification.
+
+To withdraw a published release, delete it: Sockseek follows the latest release, so it returns to the one before.
+
 ## Building the base index
 
 The build needs Python 3 with SQLite 3.41 or newer, the `duckdb` package, `curl`, `lbzip2`, `brotli` and `gh`. It takes a few hours and about 40 GB in its work folder. Put SQLite's temporary files on an SSD: its large sorts are very slow on a spinning disk.

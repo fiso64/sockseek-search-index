@@ -5,12 +5,13 @@ usage: recent.py <work-dir>
 Reads <work-dir>/mbdump (dump.py <work-dir> recent) and the base index's files in <work-dir>/base
 (release.py fetch-base); writes <work-dir>/out/recent.db, in the base files' layout. A release is new when
 its release group is in no base file. Nobody has listened to a new release yet: it ranks as a share of its
-best known artist's listeners, so a well known artist's new album comes first. Covers are left to Deezer's
-search, as the dump's links and the Cover Art Archive's own dump are not read.
+best known artist's listeners, so a well known artist's new album comes first. Albums carry their Cover Art
+Archive image; their Deezer albums are left to Sockseek's search, as reading the dump's links costs more.
 """
 import os, sqlite3, sys, uuid
 
 import layout
+from covers import album_covers
 from dump import rows
 from layout import log
 
@@ -44,7 +45,7 @@ def stage(db):
     if groups > len(known) / 10:
         sys.exit(f"{groups:,} of the dump's release groups are not in the base index: is it the right base?")
     new = {id for (id,) in db.execute("SELECT id FROM release_group")}
-    load(db, "release", "id INTEGER PRIMARY KEY, rg INT, status INT", rows(table("release"), [0, 4, 5], lambda p: int(p[4]) in new))
+    load(db, "release", "id INTEGER PRIMARY KEY, rg INT, status INT, gid TEXT", rows(table("release"), [0, 4, 5, 1], lambda p: int(p[4]) in new))
     releases = {id for (id,) in db.execute("SELECT id FROM release")}
     load(db, "release_year", "release INT, year INT",
          [*rows(table("release_country"), [0, 2], lambda p: int(p[0]) in releases),
@@ -133,6 +134,9 @@ def rank(db):
             WHERE a.id != 1 AND a.name NOT LIKE '[%]' AND a.id NOT IN (SELECT id FROM known_artist)
             AND a.id IN (SELECT artist FROM artist_credit_name WHERE ac IN (SELECT ac FROM new_album UNION SELECT ac FROM new_song));
     """)
+    covers = album_covers(db, os.path.join(work, "caa", "mbdump"), "release", "first_year", "release_group",
+                          {id for (id,) in db.execute("SELECT id FROM release")})
+    log(f"new album covers: {covers:,}")
     log(f"new albums, songs and artists: {[db.execute(f'SELECT count(*) FROM new_{kind}').fetchone()[0] for kind in ('album', 'song', 'artist')]}")
 
 
@@ -144,9 +148,11 @@ def pack(staged, path):
             GROUP BY artist ORDER BY max(listeners) DESC;
         CREATE INDEX credit_name ON credit(name);
         INSERT INTO album_type SELECT id, name FROM s.release_group_primary_type;
-        INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid)
-            SELECT a.title, c.id, a.year, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners, unhex(replace(a.gid, '-', ''))
-            FROM s.new_album a JOIN credit c ON c.name = a.artist ORDER BY a.listeners DESC, a.id;
+        INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image)
+            SELECT a.title, c.id, a.year, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners,
+                   unhex(replace(a.gid, '-', '')), unhex(replace(v.release, '-', '')), v.image
+            FROM s.new_album a JOIN credit c ON c.name = a.artist LEFT JOIN s.album_cover v ON v.mbid = a.gid
+            ORDER BY a.listeners DESC, a.id;
         INSERT INTO artist (name, comment, listeners, mbid)
             SELECT name, comment, 0, unhex(replace(gid, '-', '')) FROM s.new_artist ORDER BY id;
         CREATE INDEX album_mbid ON album(mbid);

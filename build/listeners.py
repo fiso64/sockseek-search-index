@@ -15,6 +15,7 @@ from pathlib import Path
 
 import duckdb
 
+from dump import COLUMNS
 from layout import log
 
 KINDS = ("recording", "release")
@@ -87,17 +88,17 @@ def reduce(url, offset):
         sys.exit("The download broke off: resume from the offset of the last file logged")
 
 
-def tsv(table, columns):
-    names = ", ".join(f"'column{i}': 'VARCHAR'" for i in range(columns))
-    return (f"read_csv('{work / 'mbdump' / table}', delim='\\t', header=false, quote='', escape='', "
-            f"columns={{{names}}}, null_padding=true, ignore_errors=true)")
+def tsv(table):
+    # Strict: a row without the schema's columns stops the count.
+    names = ", ".join(f"'column{i}': 'VARCHAR'" for i in range(COLUMNS[table]))
+    return f"read_csv('{work / 'mbdump' / table}', delim='\\t', header=false, quote='', escape='', columns={{{names}}})"
 
 
 def count():
     con = connect()
     # Recordings by their own id; releases by their group's, so an album's editions share listeners.
-    con.execute(f"CREATE TABLE recording_map AS SELECT column1 AS gid, column0::BIGINT AS id FROM {tsv('recording', 9)}")
-    con.execute(f"CREATE TABLE release_map AS SELECT column1 AS gid, column4::BIGINT AS id FROM {tsv('release', 14)}")
+    con.execute(f"CREATE TABLE recording_map AS SELECT column1 AS gid, column0::BIGINT AS id FROM {tsv('recording')}")
+    con.execute(f"CREATE TABLE release_map AS SELECT column1 AS gid, column4::BIGINT AS id FROM {tsv('release')}")
     target = sqlite3.connect(work / "listeners.db.part")
     for kind, table in (("recording", "recording_listeners"), ("release", "rg_listeners")):
         parts = tmp / f"parts-{kind}"

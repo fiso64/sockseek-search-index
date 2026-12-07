@@ -14,7 +14,7 @@ import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from dump import latest
-from layout import FORMAT, log
+from layout import FORMAT, check as check_layout, log
 
 REPO = "fiso64/sockseek-search-index"
 DOWNLOADS = f"https://github.com/{REPO}/releases"
@@ -84,6 +84,9 @@ def check_known(path):
 
 def check(work, build, previous):
     out = os.path.join(work, "out")
+    for name in (BASE_FILES if build == "base" else ("recent.db",)):
+        if problems := check_layout(os.path.join(out, name)):
+            sys.exit(f"{name} is unfit to publish:\n" + "\n".join(problems))
     if build == "base":
         check_known(os.path.join(out, "index.db"))
         # A dump that lost or gained much is more likely broken than real.

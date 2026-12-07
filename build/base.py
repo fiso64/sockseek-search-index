@@ -11,7 +11,8 @@ crawl on a spinning disk.
 import os, re, sqlite3, sys
 
 import layout
-from dump import rows
+from covers import album_covers
+from dump import fields, rows
 from layout import log
 
 MIN_TRACK_LISTENERS = 10
@@ -222,64 +223,24 @@ def artists():
 
 
 def covers():
-    """Each album's front cover in the Cover Art Archive, chosen as the archive chooses it: the
-    release editors picked for the album, else the earliest release with a front image."""
     db = connect("albums.db", fresh=False)
-    caa = os.path.join(WORK, "caa", "mbdump")
-    db.executescript("""
-        DROP TABLE IF EXISTS album_cover;
-        CREATE TEMP TABLE front_type (image INTEGER PRIMARY KEY);
-        CREATE TEMP TABLE image (id INTEGER PRIMARY KEY, release INT, ordering INT);
-        CREATE TEMP TABLE chosen (rg INTEGER PRIMARY KEY, release INT);
-        CREATE TEMP TABLE release_gid (id INTEGER PRIMARY KEY, gid TEXT);
-    """)
-    db.executemany("INSERT INTO front_type VALUES (?)", rows(f"{caa}/cover_art_archive.cover_art_type", [0], lambda p: p[1] == "1"))
-    db.executemany("INSERT INTO image VALUES (?, ?, ?)", rows(f"{caa}/cover_art_archive.cover_art", [0, 1, 4]))
-    db.executemany("INSERT OR IGNORE INTO chosen VALUES (?, ?)", rows(f"{caa}/cover_art_archive.release_group_cover_art", [0, 1]))
-    db.executemany("INSERT INTO release_gid VALUES (?, ?)", rows(os.path.join(MBDUMP, "release"), [0, 1]))
-    log("loaded cover art and release ids")
-    db.executescript(f"""
-        {RELEASE_YEAR}
-        CREATE TEMP TABLE release_front AS
-            SELECT release, id AS image FROM (
-                SELECT i.release, i.id, row_number() OVER (PARTITION BY i.release ORDER BY i.ordering, i.id) AS number
-                FROM image i JOIN front_type f ON f.image = i.id)
-            WHERE number = 1;
-        CREATE INDEX temp.release_front_release ON release_front(release);
-        CREATE TABLE album_cover (mbid TEXT PRIMARY KEY, release TEXT NOT NULL, image INT NOT NULL) WITHOUT ROWID;
-        INSERT INTO album_cover
-            SELECT g.gid, x.gid, f.image FROM (
-                SELECT r.rg, r.id, row_number() OVER (PARTITION BY r.rg ORDER BY c.release IS NULL, y.year IS NULL, y.year, r.id) AS number
-                FROM release_front f0 JOIN s.release r ON r.id = f0.release
-                LEFT JOIN chosen c ON c.rg = r.rg AND c.release = r.id
-                LEFT JOIN release_year y ON y.release = r.id) best
-            JOIN release_front f ON f.release = best.id
-            JOIN release_gid x ON x.id = best.id
-            JOIN s.release_group g ON g.id = best.rg
-            WHERE best.number = 1;
-    """)
+    db.execute("CREATE TEMP TABLE release_gid (id INTEGER PRIMARY KEY, rg INT, gid TEXT)")
+    db.executemany("INSERT INTO release_gid VALUES (?, ?, ?)", rows(os.path.join(MBDUMP, "release"), [0, 4, 1]))
+    db.executescript(RELEASE_YEAR)
+    count = album_covers(db, os.path.join(WORK, "caa", "mbdump"), "release_gid", "release_year", "s.release_group")
     db.commit()
-    log(f"album covers: {db.execute('SELECT count(*) FROM album_cover').fetchone()[0]:,}")
+    log(f"album covers: {count:,}")
 
 
 def deezer_links(kind):
     """URL id -> Deezer id, for MusicBrainz's links to Deezer albums or artists."""
     pattern = re.compile(rf"https?://(?:www\.)?deezer\.com/(?:[a-z]{{2}}/)?{kind}/(\d+)$")
-    found = {}
-    with open(os.path.join(MBDUMP, "url"), encoding="utf-8") as lines:
-        for line in lines:
-            parts = line.split("\t", 3)
-            if match := pattern.match(parts[2]):
-                found[parts[0]] = int(match.group(1))
-    return found
+    return {parts[0]: int(match.group(1)) for parts in fields(os.path.join(MBDUMP, "url")) if (match := pattern.match(parts[2]))}
 
 
 def relations(table):
     """(entity id, url id) of a l_<entity>_url table."""
-    with open(os.path.join(MBDUMP, table), encoding="utf-8") as lines:
-        for line in lines:
-            parts = line.split("\t", 4)
-            yield parts[2], parts[3]
+    return ((parts[2], parts[3]) for parts in fields(os.path.join(MBDUMP, table)))
 
 
 def deezer():

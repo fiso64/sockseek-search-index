@@ -61,3 +61,47 @@ def finish(db, path):
     db.close()
     os.replace(path + ".part", path)
     log(f"{os.path.basename(path)}: {os.path.getsize(path) / 1e6:,.0f} MB")
+
+
+# Each check's query counts the rows it doubts. Structural ones allow none. The others allow a few odd entries,
+# as MusicBrainz has some, but fail when a misread column spoils many: (query, share of rows allowed, problem).
+CHECKS = {
+    "album": [
+        ("title = '' OR length(mbid) != 16 OR credit NOT IN (SELECT id FROM credit) OR listeners < 0", 0, "albums without a title, MBID or credit"),
+        ("type IS NOT NULL AND type NOT IN (SELECT id FROM album_type)", 0, "albums of an unknown type"),
+        ("min_tracks > max_tracks OR cover_release IS NOT NULL AND length(cover_release) != 16 OR deezer <= 0", 0, "albums with impossible track counts or cover links"),
+        ("year IS NOT NULL AND year NOT BETWEEN 1800 AND CAST(strftime('%Y') AS INT) + 2", 0.001, "albums with implausible years"),
+        ("max_tracks > 500", 0.001, "albums with implausible track counts"),
+    ],
+    "artist": [
+        ("name = '' OR listeners < 0 OR mbid IS NOT NULL AND length(mbid) != 16 OR deezer <= 0", 0, "artists without a name or with impossible links"),
+    ],
+    "track": [
+        ("title = '' OR credit NOT IN (SELECT id FROM credit) OR album IS NOT NULL AND album NOT IN (SELECT rank FROM album) OR listeners < 0",
+         0, "tracks without a title or credit, or with a missing album"),
+        ("year IS NOT NULL AND year NOT BETWEEN 1800 AND CAST(strftime('%Y') AS INT) + 2", 0.001, "tracks with implausible years"),
+        ("length IS NOT NULL AND length NOT BETWEEN 1 AND 6 * 3600 OR shorter < 0 OR longer < 0", 0.001, "tracks with implausible lengths"),
+    ],
+}
+
+
+def check(path):
+    """The problems that make a built file unfit to publish: a layout other than SCHEMA's, or doubtful rows."""
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    expected = sqlite3.connect(":memory:")
+    expected.executescript(SCHEMA)
+    problems = []
+    for (table,) in expected.execute("SELECT name FROM sqlite_schema WHERE type = 'table'"):
+        columns = lambda source: source.execute(f"SELECT name, type, \"notnull\" FROM pragma_table_info('{table}')").fetchall()
+        if columns(db) != columns(expected):
+            problems.append(f"{table} has columns {columns(db)}, where the layout has {columns(expected)}")
+    if problems:
+        return problems
+    for table, checks in CHECKS.items():
+        total = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        for where, allowed, problem in checks:
+            doubtful = db.execute(f"SELECT count(*) FROM {table} WHERE {where}").fetchone()[0]
+            if doubtful > allowed * total:
+                example = db.execute(f"SELECT * FROM {table} WHERE {where} LIMIT 1").fetchone()
+                problems.append(f"{doubtful:,} of {total:,} {problem}, such as {example}")
+    return problems
