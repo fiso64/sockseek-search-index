@@ -19,8 +19,8 @@ ENCLOSING = {"Ps", "Pe", "Pi", "Pf"}
 
 
 def fold(text):
-    # Lower case again after decomposing: ™ decomposes to TM.
-    text = unicodedata.normalize("NFKD", text.lower().translate(LETTERS)).lower()
+    # Lower case and spell out letters after decomposing: ™ decomposes to TM, ǣ to æ.
+    text = unicodedata.normalize("NFKD", text.lower()).lower().translate(LETTERS)
     return "".join(ch for ch in text if unicodedata.category(ch) != "Mn").replace("&", " and ")
 
 
