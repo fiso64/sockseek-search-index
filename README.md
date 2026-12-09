@@ -47,3 +47,16 @@ python3 build/release.py publish "$work" base
 ```
 
 `base.py` can also run single steps, for example `base.py "$work" pack`. Each script's header describes its inputs and outputs.
+
+### Changing how names are spelled for search
+
+`build/fold.py` decides which words and spellings the index holds. Sockseek splits what is typed the same way, in `SearchCompletionText.cs`: change both together. To publish the change without building the base again, rebuild only the search text of the latest base. This takes about an hour:
+
+```sh
+# The latest base's files in "$work/out", the artists.db of the build that made them in "$work",
+# and the name of its MusicBrainz dump in "$work/mbdump/DUMP".
+SQLITE_TMPDIR=/path/on/ssd python3 build/base.py "$work" reindex
+python3 build/release.py publish "$work" base
+```
+
+The next scheduled run builds `recent.db` with the new spellings.

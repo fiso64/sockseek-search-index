@@ -1,14 +1,16 @@
 """The base index: every artist, album and track MusicBrainz knows, ranked by ListenBrainz listeners.
 
 usage: base.py <work-dir> [step ...]
-Steps, in order, all by default: stage albums tracks artists covers deezer artistlinks pack.
+Steps, in order, all by default: stage albums tracks artists covers deezer artistlinks pack. The reindex step,
+never run by default, only rebuilds <work-dir>/out's search text, after a change to fold.py: it needs the files
+in <work-dir>/out and <work-dir>/artists.db.
 Reads <work-dir>/mbdump and <work-dir>/caa/mbdump (dump.py <work-dir> base) and <work-dir>/listeners.db
 (listeners.py). Writes intermediates to <work-dir> and the index to <work-dir>/out/index.db and long-tail.db:
 index.db holds the artists and albums somebody listens to and the tracks at least MIN_TRACK_LISTENERS people do;
 long-tail.db everything else. Takes a few hours and about 40 GB. Set SQLITE_TMPDIR to an SSD: the big sorts
 crawl on a spinning disk.
 """
-import os, re, sqlite3, sys
+import os, re, shutil, sqlite3, sys
 
 import layout
 from covers import album_covers
@@ -292,6 +294,31 @@ def artist_links():
     log(f"artist links: {db.execute('SELECT count(*) FROM artist_link').fetchone()[0]:,}")
 
 
+# The files: what selects each one's tracks, and its albums and artists.
+TIERS = [("index.db", f"listeners >= {MIN_TRACK_LISTENERS}", "listeners > 0"),
+         ("long-tail.db", f"listeners < {MIN_TRACK_LISTENERS}", "listeners = 0")]
+
+
+def sources(db, others_where):
+    """temp.source: the file's artists as artists.db has them, numbered as the file numbers them, which it selects in order."""
+    db.executescript(f"""
+        DROP TABLE IF EXISTS temp.source;
+        CREATE TEMP TABLE source (rank INTEGER PRIMARY KEY, name TEXT, comment TEXT, aliases TEXT);
+        INSERT INTO temp.source (name, comment, aliases) SELECT name, comment, aliases FROM artists.artist WHERE {others_where} ORDER BY rank;
+    """)
+
+
+def search(db, others_where):
+    """Indexes a file's search text. Needs artists.db attached as artists."""
+    # Only the albums the file suggests are searchable; those its tracks came out on follow them, unindexed.
+    layout.fill(db, "album", "SELECT a.rank, c.name, a.title FROM album a JOIN credit c ON c.id = a.credit "
+                             f"WHERE a.rank <= (SELECT max(rank) FROM album WHERE {others_where}) ORDER BY a.rank")
+    # Aliases make names in other scripts and spellings findable.
+    sources(db, others_where)
+    layout.fill(db, "artist", "SELECT a.rank, a.name, coalesce(s.aliases, '') FROM artist a JOIN temp.source s ON s.rank = a.rank ORDER BY a.rank")
+    layout.fill(db, "track", "SELECT t.rank, c.name, t.title FROM track t JOIN credit c ON c.id = t.credit ORDER BY t.rank")
+
+
 def tier(name, tracks_where, others_where):
     """One file: the tracks, albums and artists the conditions select, numbered best known first."""
     path = os.path.join(WORK, "out", name)
@@ -316,18 +343,9 @@ def tier(name, tracks_where, others_where):
             LEFT JOIN albums.album_deezer z ON z.mbid = a.mbid"""
     db.executescript(f"""
         {album} WHERE a.{others_where} ORDER BY a.rank;
-        CREATE TEMP TABLE suggested AS SELECT max(rank) AS albums FROM album;
         {album} WHERE NOT a.{others_where} AND a.{referenced} ORDER BY a.rank;
-        ALTER TABLE artist ADD COLUMN source INT;
-        INSERT INTO artist (name, comment, listeners, source)
-            SELECT name, comment, listeners, rank FROM artists.artist WHERE {others_where} ORDER BY rank;
+        INSERT INTO artist (name, comment, listeners) SELECT name, comment, listeners FROM artists.artist WHERE {others_where} ORDER BY rank;
     """)
-    # Only the albums this file suggests are searchable; the others follow them, unindexed.
-    layout.fill(db, "album", "SELECT a.rank, c.name, a.title FROM album a JOIN credit c ON c.id = a.credit "
-                             "WHERE a.rank <= (SELECT albums FROM temp.suggested) ORDER BY a.rank")
-    # Aliases make names in other scripts and spellings findable.
-    layout.fill(db, "artist", "SELECT a.rank, s.name, coalesce(s.aliases, '') FROM artist a JOIN artists.artist s ON s.rank = a.source ORDER BY a.rank")
-    db.execute("ALTER TABLE artist DROP COLUMN source")
     # An artist's picture: its Deezer artist, and its MBID for the fallback: every artist's in the long tail,
     # the best known ones' without a Deezer link in the standard index.
     keep = "1" if name == "long-tail.db" else f"l.deezer IS NULL AND artist.rank <= {STANDARD_MBID_RANKS}"
@@ -341,16 +359,34 @@ def tier(name, tracks_where, others_where):
                t.listeners
         FROM (SELECT * FROM tracks.track WHERE {tracks_where}) t JOIN credit c ON c.name = t.artist
         LEFT JOIN album al ON al.mbid = unhex(replace(t.album, '-', '')) ORDER BY t.rank""")
-    layout.fill(db, "track", "SELECT t.rank, c.name, t.title FROM track t JOIN credit c ON c.id = t.credit ORDER BY t.rank")
     db.executescript("DROP INDEX album_mbid; DROP INDEX credit_name;")
+    search(db, others_where)
     layout.finish(db, path)
 
 
 def pack():
     os.makedirs(os.path.join(WORK, "out"), exist_ok=True)
     # Whatever nobody listens to waits in the optional long tail.
-    tier("index.db", f"listeners >= {MIN_TRACK_LISTENERS}", "listeners > 0")
-    tier("long-tail.db", f"listeners < {MIN_TRACK_LISTENERS}", "listeners = 0")
+    for name, tracks_where, others_where in TIERS:
+        tier(name, tracks_where, others_where)
+
+
+def reindex():
+    for name, _, others_where in TIERS:
+        path = os.path.join(WORK, "out", name)
+        shutil.copyfile(path, path + ".part")
+        db = sqlite3.connect(path + ".part")
+        db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000000;")
+        db.execute(f"ATTACH '{os.path.join(WORK, 'artists.db')}' AS artists")
+        # artists.db must be the one the file was built from, or aliases would go to the wrong artists.
+        sources(db, others_where)
+        if mismatched := db.execute("""SELECT count(*) FROM artist a FULL JOIN temp.source s ON s.rank = a.rank
+                WHERE a.name IS NOT s.name OR a.comment IS NOT s.comment""").fetchone()[0]:
+            sys.exit(f"{name}: {mismatched:,} artists differ from artists.db's")
+        for table in ("album", "artist", "track"):
+            db.execute(f"DROP TABLE {table}_fts")
+        search(db, others_where)
+        layout.finish(db, path)
 
 
 STEPS = {"stage": stage, "albums": albums, "tracks": tracks, "artists": artists, "covers": covers,
@@ -359,4 +395,4 @@ STEPS = {"stage": stage, "albums": albums, "tracks": tracks, "artists": artists,
 if __name__ == "__main__":
     for step in sys.argv[2:] or STEPS:
         log(f"step {step}")
-        STEPS[step]()
+        (STEPS | {"reindex": reindex})[step]()

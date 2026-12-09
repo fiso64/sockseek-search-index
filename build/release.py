@@ -19,9 +19,11 @@ from layout import FORMAT, check as check_layout, log
 REPO = "fiso64/sockseek-search-index"
 DOWNLOADS = f"https://github.com/{REPO}/releases"
 BASE_FILES = ("index.db", "long-tail.db")
-# Searches a base index must answer: (table, text, title, artist) with the release among the first matches.
+# Searches a base index must answer: (table, indexed words, title, artist) with the release among the first matches.
+# The last three need fold.py's other spellings: symbols as letters, numbers by value and names of symbols alone.
 KNOWN = [("artist", "radiohead", None, "Radiohead"), ("album", "ok computer", "OK Computer", "Radiohead"),
-         ("track", "bohemian rhapsody", "Bohemian Rhapsody", "Queen")]
+         ("track", "bohemian rhapsody", "Bohemian Rhapsody", "Queen"), ("album", "pink funhouse", "Funhouse", "P!nk"),
+         ("album", "led zeppelin 4", "[Led Zeppelin IV]", "Led Zeppelin"), ("artist", "sym212121", None, "!!!")]
 
 
 def manifest():
