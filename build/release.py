@@ -4,26 +4,32 @@ usage: release.py pending
        release.py fetch-base <work-dir>
        release.py publish <work-dir> base|recent [long-tail-quality]
 pending prints dump=<name> when MusicBrainz has a dump newer than the latest release was built from.
-fetch-base unpacks the latest release's base files, index.db and long-tail.db, into <work-dir>/base.
+fetch-base unpacks the latest release's index.db and long-tail.db into <work-dir>/base.
 publish compresses <work-dir>/out's files, checks them, writes manifest-<FORMAT>.json and creates a release
-named after the dump in <work-dir>/mbdump/DUMP. A base release has index.db and long-tail.db (the long tail
-at quality 9 unless given; 5 is about 25 times faster for about 9% more). A recent release has recent.db and
+named after the dump in <work-dir>/mbdump/DUMP. A base release has index.db, long-tail.db and relations.db (the
+last two at quality 9 unless given; 5 is about 25 times faster for about 9% more). A recent release has recent.db and
 refers to the latest release's base files, which Sockseek then keeps. Needs brotli, curl, and gh signed in.
 """
 import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from dump import latest
-from layout import FORMAT, check as check_layout, log
+from layout import FORMAT, check as check_layout, check_relations, log
 
 REPO = "fiso64/sockseek-search-index"
 DOWNLOADS = f"https://github.com/{REPO}/releases"
-BASE_FILES = ("index.db", "long-tail.db")
+# The files with suggestions, and all a base release holds.
+INDEX_FILES = ("index.db", "long-tail.db")
+BASE_FILES = INDEX_FILES + ("relations.db",)
+# An artist whose albums relations.db must know: (MBID, an album of theirs).
+KNOWN_ARTIST = ("a74b1b7f-71a5-4011-9441-d0b5e4122711", "OK Computer")
 # Searches a base index must answer: (table, indexed words, title, artist) with the release among the first matches.
 # The last three need fold.py's other spellings: symbols as letters, numbers by value and names of symbols alone.
 KNOWN = [("artist", "radiohead", None, "Radiohead"), ("album", "ok computer", "OK Computer", "Radiohead"),
          ("track", "bohemian rhapsody", "Bohemian Rhapsody", "Queen"), ("album", "pink funhouse", "Funhouse", "P!nk"),
-         ("album", "led zeppelin 4", "[Led Zeppelin IV]", "Led Zeppelin"), ("artist", "sym212121", None, "!!!")]
+         ("album", "led zeppelin 4", "[Led Zeppelin IV]", "Led Zeppelin"), ("artist", "sym212121", None, "!!!"),
+         # Found by a label and by a writer, which they do not show.
+         ("album", "sub pop nevermind", "Nevermind", "Nirvana"), ("track", "max martin baby one more time", "…Baby One More Time", "Britney Spears")]
 
 
 def manifest():
@@ -53,7 +59,7 @@ def pending():
 def fetch_base(work):
     os.makedirs(os.path.join(work, "base"), exist_ok=True)
     for file in manifest()["files"]:
-        if file["name"] not in BASE_FILES:
+        if file["name"] not in INDEX_FILES:
             continue
         path = os.path.join(work, "base", file["name"])
         with open(path, "wb") as output:
@@ -84,13 +90,28 @@ def check_known(path):
             sys.exit(f"{os.path.basename(path)}: searching {table}s for '{text}' finds {found[:5]}")
 
 
+def check_known_artist(out):
+    """relations.db must lead from a well known artist to one of their albums in the standard index."""
+    mbid, title = KNOWN_ARTIST
+    db = sqlite3.connect(f"file:{os.path.join(out, 'index.db')}?mode=ro", uri=True)
+    db.execute(f"ATTACH 'file:{os.path.join(out, 'relations.db')}?mode=ro' AS r")
+    found = db.execute("""SELECT 1 FROM r.artist a JOIN r.artist_album x ON x.artist = a.ref
+        JOIN album b ON b.rank = x.album / 2 AND x.album % 2 = 0 WHERE a.mbid = unhex(replace(?, '-', '')) AND b.title = ?""",
+        (mbid, title)).fetchone()
+    if not found:
+        sys.exit(f"relations.db does not lead from artist {mbid} to '{title}'")
+
+
 def check(work, build, previous):
     out = os.path.join(work, "out")
-    for name in (BASE_FILES if build == "base" else ("recent.db",)):
+    for name in (INDEX_FILES if build == "base" else ("recent.db",)):
         if problems := check_layout(os.path.join(out, name)):
             sys.exit(f"{name} is unfit to publish:\n" + "\n".join(problems))
     if build == "base":
         check_known(os.path.join(out, "index.db"))
+        if problems := check_relations(os.path.join(out, "relations.db"), [os.path.join(out, name) for name in INDEX_FILES]):
+            sys.exit("relations.db is unfit to publish:\n" + "\n".join(problems))
+        check_known_artist(out)
         # A dump that lost or gained much is more likely broken than real.
         for file in (previous or {}).get("files", []):
             if file["name"] in BASE_FILES and not 0.8 <= os.path.getsize(os.path.join(out, file["name"])) / file["diskBytes"] <= 1.25:
@@ -134,7 +155,8 @@ def publish(work, build, long_tail_quality):
     os.makedirs(os.path.join(work, "release"), exist_ok=True)
     if build == "base":
         with ThreadPoolExecutor(2) as pool:
-            files = list(pool.map(lambda file: compress(work, tag, *file), [("index.db", "standard", 9), ("long-tail.db", "full", long_tail_quality)]))
+            files = list(pool.map(lambda file: compress(work, tag, *file),
+                                  [("index.db", "standard", 9), ("long-tail.db", "full", long_tail_quality), ("relations.db", "relations", long_tail_quality)]))
         notes = f"Built from MusicBrainz dump {dump} and ListenBrainz listener counts."
     else:
         base = [file for file in previous["files"] if file["name"] in BASE_FILES]

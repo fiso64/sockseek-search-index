@@ -8,7 +8,7 @@ import os, sqlite3, time
 
 from fold import search_text
 
-FORMAT = 3
+FORMAT = 4
 # The two- and three-letter prefix indexes keep short prefixes fast.
 FTS = "fts5(text, content='', tokenize='unicode61 remove_diacritics 2', detail=none, columnsize=0, prefix='2 3')"
 SCHEMA = """
@@ -26,6 +26,28 @@ SCHEMA = """
     CREATE TABLE track (rank INTEGER PRIMARY KEY, title TEXT NOT NULL, credit INT NOT NULL, year INT, album INT,
         length INT, shorter INT, longer INT, listeners INT NOT NULL);
 """
+# relations.db: which of index.db's and long-tail.db's rows belong together. It names a row of either by a
+# reference: twice its rank in index.db, or twice its rank in long-tail.db plus one. An album is referred to
+# in the file that suggests it. The three files are of one build and are only read together.
+RELATIONS = """
+    -- The files the references are into, by the bit that tells them apart, and how many rows each has:
+    -- a reader that finds other files beside this one must not follow its references.
+    CREATE TABLE base (file INTEGER PRIMARY KEY, artists INT NOT NULL, albums INT NOT NULL, tracks INT NOT NULL);
+    CREATE TABLE artist (mbid BLOB PRIMARY KEY, ref INT NOT NULL) WITHOUT ROWID;
+    -- A suggested artist is known by its row.
+    CREATE UNIQUE INDEX artist_ref ON artist(ref);
+    -- The albums and tracks an artist is credited for, alone or with others.
+    CREATE TABLE artist_album (artist INT NOT NULL, album INT NOT NULL, PRIMARY KEY (artist, album)) WITHOUT ROWID;
+    CREATE TABLE artist_track (artist INT NOT NULL, track INT NOT NULL, PRIMARY KEY (artist, track)) WITHOUT ROWID;
+    -- The tracks of all an album's releases, in the order of the releases that first have them.
+    CREATE TABLE album_track (album INT NOT NULL, number INT NOT NULL, track INT NOT NULL, PRIMARY KEY (album, number)) WITHOUT ROWID;
+"""
+# recent.db alone says whose its albums and tracks are, by the artist's MBID and its own ranks: relations.db
+# is of the base build and knows nothing newer.
+RECENT_RELATIONS = """
+    CREATE TABLE artist_album (artist BLOB NOT NULL, album INT NOT NULL, PRIMARY KEY (artist, album)) WITHOUT ROWID;
+    CREATE TABLE artist_track (artist BLOB NOT NULL, track INT NOT NULL, PRIMARY KEY (artist, track)) WITHOUT ROWID;
+"""
 started = time.time()
 
 
@@ -33,18 +55,18 @@ def log(message):
     print(f"[{time.time() - started:7.1f}s] {message}", flush=True)
 
 
-def create(path):
+def create(path, schema=SCHEMA):
     """A new index file, written as path.part until finish()."""
     for leftover in (path, path + ".part"):
         if os.path.exists(leftover):
             os.remove(leftover)
     db = sqlite3.connect(path + ".part")
-    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000000;" + SCHEMA)
+    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000000;" + schema)
     return db
 
 
 def fill(db, table, rows):
-    """Indexes the text of the rows selected as (rank, artist, title or aliases)."""
+    """Indexes the text of the rows selected as (rank, then the names it is found by: artist, title, hidden names)."""
     db.execute(f"CREATE VIRTUAL TABLE {table}_fts USING {FTS}")
     cursor = db.execute(rows)
     while batch := cursor.fetchmany(200_000):
@@ -104,4 +126,34 @@ def check(path):
             if doubtful > allowed * total:
                 example = db.execute(f"SELECT * FROM {table} WHERE {where} LIMIT 1").fetchone()
                 problems.append(f"{doubtful:,} of {total:,} {problem}, such as {example}")
+    return problems
+
+
+def check_relations(path, files):
+    """The problems that make relations.db unfit to publish: another layout than RELATIONS', or references to
+    rows the two index files, given standard first, do not have."""
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    expected = sqlite3.connect(":memory:")
+    expected.executescript(RELATIONS)
+    tables = lambda source: source.execute("SELECT name, sql FROM sqlite_schema ORDER BY name").fetchall()
+    if tables(db) != tables(expected):
+        return [f"relations.db has the tables {[name for name, _ in tables(db)]}, or other columns than the layout's"]
+    counts = {}
+    problems = []
+    for bit, file in enumerate(files):
+        with sqlite3.connect(f"file:{file}?mode=ro", uri=True) as index:
+            for table in ("artist", "album", "track"):
+                counts[table, bit] = index.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        if db.execute("SELECT artists, albums, tracks FROM base WHERE file = ?", (bit,)).fetchone() != tuple(counts[t, bit] for t in ("artist", "album", "track")):
+            problems.append(f"relations.db was not built for {os.path.basename(file)}")
+    for table, column, kind in (("artist", "ref", "artist"), ("artist_album", "artist", "artist"), ("artist_album", "album", "album"),
+                                ("artist_track", "artist", "artist"), ("artist_track", "track", "track"),
+                                ("album_track", "album", "album"), ("album_track", "track", "track")):
+        for bit in (0, 1):
+            low, high = db.execute(f"SELECT min({column}), max({column}) FROM {table} WHERE {column} % 2 = {bit}").fetchone()
+            if low is not None and not (low >= 2 and high // 2 <= counts[kind, bit]):
+                problems.append(f"{table}.{column} refers to {kind} {high // 2} of file {bit}, which has {counts[kind, bit]:,}")
+    for table in ("base", "artist", "artist_album", "artist_track", "album_track"):
+        if not db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+            problems.append(f"{table} is empty")
     return problems

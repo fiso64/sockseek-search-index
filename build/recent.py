@@ -5,7 +5,8 @@ usage: recent.py <work-dir>
 Reads <work-dir>/mbdump (dump.py <work-dir> recent) and the base index's files in <work-dir>/base
 (release.py fetch-base); writes <work-dir>/out/recent.db, in the base files' layout. A release is new when
 its release group is in no base file. Nobody has listened to a new release yet: it ranks as a share of its
-best known artist's listeners, so a well known artist's new album comes first. Albums carry their Cover Art
+best known artist's listeners, so a well known artist's new album comes first. The file also says which
+artists its albums and tracks are by, for Sockseek's artist downloads. Albums carry their Cover Art
 Archive image; their Deezer albums are left to Sockseek's search, as reading the dump's links costs more.
 """
 import os, sqlite3, sys, uuid
@@ -14,6 +15,7 @@ import layout
 from covers import album_covers
 from dump import rows
 from layout import log
+from names import album_labels, song_writers
 
 # A new album ranks as if a quarter of its artist's listeners had heard it, a new song as if a tenth had.
 ALBUM_SHARE, TRACK_SHARE = 4, 10
@@ -60,10 +62,20 @@ def stage(db):
     load(db, "release_group_secondary_type", "id INTEGER PRIMARY KEY, name TEXT", rows(table("release_group_secondary_type"), [0, 1]))
     load(db, "release_group_secondary_type_join", "rg INT, st INT",
          rows(table("release_group_secondary_type_join"), [0, 1], lambda p: int(p[0]) in new))
+    # The new releases' labels and the new recordings' writers, which they are found by.
+    load(db, "release_label", "release INT, label INT", rows(table("release_label"), [1, 2], lambda p: int(p[1]) in releases))
+    labels = {label for (label,) in db.execute("SELECT label FROM release_label")}
+    load(db, "label", "id INTEGER PRIMARY KEY, name TEXT", rows(table("label"), [0, 2], lambda p: int(p[0]) in labels))
+    load(db, "l_recording_work", "recording INT, work INT", rows(table("l_recording_work"), [2, 3], lambda p: int(p[2]) in recordings))
+    works = {work for (work,) in db.execute("SELECT work FROM l_recording_work")}
+    load(db, "l_artist_work", "link INT, artist INT, work INT", rows(table("l_artist_work"), [1, 2, 3], lambda p: int(p[3]) in works))
+    links = {link for (link,) in db.execute("SELECT link FROM l_artist_work")}
+    load(db, "link", "id INTEGER PRIMARY KEY, type INT", rows(table("link"), [0, 1], lambda p: int(p[0]) in links))
+    load(db, "link_type", "id INTEGER PRIMARY KEY, name TEXT", rows(table("link_type"), [0, 6]))
     credits = {ac for (ac,) in db.execute("SELECT ac FROM release_group UNION SELECT ac FROM recording")}
     load(db, "artist_credit", "id INTEGER PRIMARY KEY, name TEXT", rows(table("artist_credit"), [0, 1], lambda p: int(p[0]) in credits))
     load(db, "artist_credit_name", "ac INT, artist INT", rows(table("artist_credit_name"), [0, 2], lambda p: int(p[0]) in credits))
-    artists = {artist for (artist,) in db.execute("SELECT artist FROM artist_credit_name")}
+    artists = {artist for (artist,) in db.execute("SELECT artist FROM artist_credit_name UNION SELECT artist FROM l_artist_work")}
     load(db, "artist", "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, comment TEXT",
          rows(table("artist"), [0, 1, 2, 13], lambda p: int(p[0]) in artists))
     log(f"new releases: {len(releases):,}, recordings: {len(recordings):,}, artists: {len(artists):,}")
@@ -92,8 +104,9 @@ def rank(db):
             SELECT r.rg, t.tracks, count(*) AS n FROM release r JOIN release_tracks t ON t.release = r.id GROUP BY r.rg, t.tracks;
         CREATE TABLE new_album AS
             SELECT g.id, g.gid, g.ac, g.name AS title, c.name AS artist, g.type, x.secondary, s.bootleg, s.year, t.min_tracks, t.max_tracks,
-                   coalesce(l.listeners, 0) / {ALBUM_SHARE} AS listeners
+                   coalesce(l.listeners, 0) / {ALBUM_SHARE} AS listeners, n.names AS labels
             FROM release_group g JOIN artist_credit c ON c.id = g.ac
+            LEFT JOIN ({album_labels("")}) n ON n.rg = g.id
             JOIN (SELECT r.rg, min(coalesce(r.status, 0) = 3) AS bootleg, min(y.year) AS year
                   FROM release r LEFT JOIN first_year y ON y.release = r.id GROUP BY r.rg) s ON s.rg = g.id
             LEFT JOIN (SELECT rg, min(tracks) AS min_tracks, max(tracks) AS max_tracks FROM (
@@ -103,13 +116,16 @@ def rank(db):
             LEFT JOIN (SELECT j.rg, group_concat(t.name, '+') AS secondary FROM release_group_secondary_type_join j
                        JOIN release_group_secondary_type t ON t.id = j.st GROUP BY j.rg) x ON x.rg = g.id
             LEFT JOIN credit_listeners l ON l.ac = g.ac;
-        -- A song's album is its first new one, an official studio album where there is one.
+        -- A song's album is its first new one, its artist's own and an official studio album where there is one.
         CREATE TABLE song_album AS
             SELECT recording, rg, year FROM (
                 SELECT t.recording, r.rg, y.year, row_number() OVER (PARTITION BY t.recording ORDER BY
+                    g.ac != c.ac AND NOT EXISTS (SELECT 1 FROM artist_credit_name mine JOIN artist_credit_name theirs
+                        ON theirs.artist = mine.artist WHERE mine.ac = c.ac AND theirs.ac = g.ac),
                     coalesce(r.status, 0) != 1, CASE g.type WHEN 1 THEN 0 WHEN 3 THEN 1 WHEN 2 THEN 2 ELSE 3 END,
                     x.rg IS NOT NULL, y.year IS NULL, y.year, g.id) AS number
-                FROM track t JOIN medium m ON m.id = t.medium JOIN release r ON r.id = m.release JOIN release_group g ON g.id = r.rg
+                FROM track t JOIN recording c ON c.id = t.recording
+                JOIN medium m ON m.id = t.medium JOIN release r ON r.id = m.release JOIN release_group g ON g.id = r.rg
                 LEFT JOIN first_year y ON y.release = r.id
                 LEFT JOIN (SELECT DISTINCT rg FROM release_group_secondary_type_join) x ON x.rg = g.id)
             WHERE number = 1;
@@ -127,6 +143,8 @@ def rank(db):
             UNION ALL
             SELECT lower(c.name) || char(10) || lower(t.title) FROM base1.track t JOIN base1.credit c ON c.id = t.credit
             WHERE lower(c.name) || char(10) || lower(t.title) IN (SELECT song FROM new_song));
+        ALTER TABLE new_song ADD COLUMN writers TEXT;
+        UPDATE new_song SET writers = w.names FROM ({song_writers("", "new_song")}) w WHERE w.song = new_song.song;
         -- The new albums' and songs' artists the base index does not know by name; Various Artists and special
         -- purpose artists such as [unknown] name nobody.
         CREATE TABLE new_artist AS
@@ -164,9 +182,29 @@ def pack(staged, path):
         DROP INDEX album_mbid;
         DROP INDEX credit_name;
     """)
-    layout.fill(db, "album", "SELECT a.rank, c.name, a.title FROM album a JOIN credit c ON c.id = a.credit ORDER BY a.rank")
-    layout.fill(db, "artist", "SELECT rank, name, '' FROM artist ORDER BY rank")
-    layout.fill(db, "track", "SELECT t.rank, c.name, t.title FROM track t JOIN credit c ON c.id = t.credit ORDER BY t.rank")
+    # Labels and writers, numbered as the albums and tracks are.
+    db.executescript("""
+        CREATE TEMP TABLE album_source (rank INTEGER PRIMARY KEY, found_by TEXT);
+        INSERT INTO album_source (found_by) SELECT labels FROM s.new_album ORDER BY listeners DESC, id;
+        CREATE TEMP TABLE track_source (rank INTEGER PRIMARY KEY, found_by TEXT);
+        INSERT INTO track_source (found_by) SELECT writers FROM s.new_song ORDER BY listeners DESC, recording;
+    """)
+    # Whose the new albums and songs are: their credits' artists.
+    db.executescript(layout.RECENT_RELATIONS + """
+        CREATE TEMP TABLE track_recording (rank INTEGER PRIMARY KEY, recording INT);
+        INSERT INTO track_recording (recording) SELECT recording FROM s.new_song ORDER BY listeners DESC, recording;
+        INSERT INTO artist_album
+            SELECT DISTINCT unhex(replace(m.gid, '-', '')), al.rank FROM s.new_album a JOIN s.artist_credit_name n ON n.ac = a.ac
+            JOIN s.artist m ON m.id = n.artist JOIN album al ON al.mbid = unhex(replace(a.gid, '-', '')) ORDER BY 1, 2;
+        INSERT INTO artist_track
+            SELECT DISTINCT unhex(replace(m.gid, '-', '')), k.rank FROM track_recording k JOIN s.new_song t ON t.recording = k.recording
+            JOIN s.artist_credit_name n ON n.ac = t.ac JOIN s.artist m ON m.id = n.artist ORDER BY 1, 2;
+    """)
+    layout.fill(db, "album", "SELECT a.rank, c.name, a.title, coalesce(s.found_by, '') FROM album a JOIN credit c ON c.id = a.credit "
+                             "JOIN album_source s ON s.rank = a.rank ORDER BY a.rank")
+    layout.fill(db, "artist", "SELECT rank, name FROM artist ORDER BY rank")
+    layout.fill(db, "track", "SELECT t.rank, c.name, t.title, coalesce(s.found_by, '') FROM track t JOIN credit c ON c.id = t.credit "
+                             "JOIN track_source s ON s.rank = t.rank ORDER BY t.rank")
     layout.finish(db, path)
 
 

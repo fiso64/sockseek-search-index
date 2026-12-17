@@ -3,11 +3,12 @@
 usage: base.py <work-dir> [step ...]
 Steps, in order, all by default: stage albums tracks artists covers deezer artistlinks pack. The reindex step,
 never run by default, only rebuilds <work-dir>/out's search text, after a change to fold.py: it needs the files
-in <work-dir>/out and <work-dir>/artists.db.
+in <work-dir>/out and the build's albums.db, tracks.db and artists.db. The relations step is the part of pack
+that writes relations.db.
 Reads <work-dir>/mbdump and <work-dir>/caa/mbdump (dump.py <work-dir> base) and <work-dir>/listeners.db
 (listeners.py). Writes intermediates to <work-dir> and the index to <work-dir>/out/index.db and long-tail.db:
 index.db holds the artists and albums somebody listens to and the tracks at least MIN_TRACK_LISTENERS people do;
-long-tail.db everything else. Takes a few hours and about 40 GB. Set SQLITE_TMPDIR to an SSD: the big sorts
+long-tail.db everything else. relations.db says which of the two files' albums and tracks are whose. Takes a few hours and about 40 GB. Set SQLITE_TMPDIR to an SSD: the big sorts
 crawl on a spinning disk.
 """
 import os, re, shutil, sqlite3, sys
@@ -16,6 +17,7 @@ import layout
 from covers import album_covers
 from dump import fields, rows
 from layout import log
+from names import album_labels, song_writers
 
 MIN_TRACK_LISTENERS = 10
 # The standard index keeps MBIDs only where they matter: for the best known artists Deezer does not link.
@@ -26,6 +28,7 @@ MBDUMP = os.path.join(WORK, "mbdump")
 # The staged tables: table -> (column indexes to keep, staging columns).
 STAGED = {
     "artist_credit": ([0, 1], "id INTEGER PRIMARY KEY, name TEXT"),
+    "artist_credit_name": ([0, 2], "ac INT, artist INT"),
     "release_group": ([0, 1, 2, 3, 4], "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, ac INT, type INT"),
     "release_group_primary_type": ([0, 1], "id INTEGER PRIMARY KEY, name TEXT"),
     "release_group_secondary_type": ([0, 1], "id INTEGER PRIMARY KEY, name TEXT"),
@@ -33,9 +36,17 @@ STAGED = {
     "release": ([0, 4, 5], "id INTEGER PRIMARY KEY, rg INT, status INT"),
     "release_country": ([0, 2], "release INT, year INT"),
     "release_unknown_country": ([0, 1], "release INT, year INT"),
-    "medium": ([0, 1, 7], "id INTEGER PRIMARY KEY, release INT, track_count INT"),
-    "track": ([2, 3], "recording INT, medium INT"),
+    "medium": ([0, 1, 7, 2], "id INTEGER PRIMARY KEY, release INT, track_count INT, position INT"),
+    "track": ([2, 3, 4], "recording INT, medium INT, position INT"),
     "recording": ([0, 1, 2, 3, 4, 8], "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, ac INT, length INT, video INT"),
+    # Labels and writers, which albums and tracks are found by.
+    "artist": ([0, 2, 1], "id INTEGER PRIMARY KEY, name TEXT, gid TEXT"),
+    "label": ([0, 2], "id INTEGER PRIMARY KEY, name TEXT"),
+    "release_label": ([1, 2], "release INT, label INT"),
+    "link": ([0, 1], "id INTEGER PRIMARY KEY, type INT"),
+    "link_type": ([0, 6], "id INTEGER PRIMARY KEY, name TEXT"),
+    "l_recording_work": ([2, 3], "recording INT, work INT"),
+    "l_artist_work": ([1, 2, 3], "link INT, artist INT, work INT"),
 }
 
 # The year a release first came out, in any country.
@@ -71,10 +82,15 @@ def stage():
     if os.path.exists(path):
         os.remove(path)
     db = sqlite3.connect(path)
-    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000000;")
+    db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000000; PRAGMA temp_store=FILE;")
     for table, (keep, columns) in STAGED.items():
         db.execute(f"CREATE TABLE {table} ({columns})")
-        db.executemany(f"INSERT INTO {table} VALUES ({','.join('?' * len(keep))})", rows(os.path.join(MBDUMP, table), keep))
+        # The dump lists rows in storage order: inserting them by id straight away seeks for each row once the table
+        # outgrows the cache. They go to a temporary table, then over in order.
+        db.execute(f"CREATE TEMP TABLE raw AS SELECT * FROM main.{table} WHERE 0")
+        db.executemany(f"INSERT INTO raw VALUES ({','.join('?' * len(keep))})", rows(os.path.join(MBDUMP, table), keep))
+        db.execute(f"INSERT INTO main.{table} SELECT * FROM raw ORDER BY 1")
+        db.execute("DROP TABLE raw")
         db.commit()
         log(f"{table}: {db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]:,} rows")
     db.execute(f"ATTACH '{os.path.join(WORK, 'listeners.db')}' AS l")
@@ -84,9 +100,12 @@ def stage():
         CREATE TABLE rg_listeners (id INTEGER PRIMARY KEY, listeners INT);
         INSERT INTO rg_listeners SELECT id, listeners FROM l.rg_listeners;
         CREATE INDEX release_rg ON release(rg);
+        CREATE INDEX credit_artist ON artist_credit_name(ac, artist);
         CREATE INDEX medium_release ON medium(release);
         CREATE INDEX track_recording ON track(recording);
         CREATE INDEX rgst_rg ON release_group_secondary_type_join(rg);
+        CREATE INDEX recording_work_recording ON l_recording_work(recording);
+        CREATE INDEX artist_work_work ON l_artist_work(work);
     """)
     db.commit()
     log("staged")
@@ -113,16 +132,20 @@ def albums():
         CREATE TEMP TABLE rg_secondary AS
             SELECT j.rg, group_concat(t.name, '+') AS secondary
             FROM s.release_group_secondary_type_join j JOIN s.release_group_secondary_type t ON t.id = j.st GROUP BY j.rg;
+        CREATE TEMP TABLE rg_labels AS {album_labels("s.")};
+        CREATE INDEX temp.rg_labels_rg ON rg_labels(rg);
         CREATE TABLE album (rank INTEGER PRIMARY KEY, mbid TEXT, title TEXT, artist TEXT, type INT, secondary TEXT, bootleg INT, year INT,
-                            listeners INT, releases INT, min_tracks INT, max_tracks INT);
-        INSERT INTO album (mbid, title, artist, type, secondary, bootleg, year, listeners, releases, min_tracks, max_tracks)
-            SELECT g.gid, g.name, a.name, g.type, x.secondary, st.bootleg_only, st.year, coalesce(l.listeners, 0), st.releases, t.min_tracks, t.max_tracks
+                            listeners INT, releases INT, min_tracks INT, max_tracks INT, labels TEXT);
+        INSERT INTO album (mbid, title, artist, type, secondary, bootleg, year, listeners, releases, min_tracks, max_tracks, labels)
+            SELECT g.gid, g.name, a.name, g.type, x.secondary, st.bootleg_only, st.year, coalesce(l.listeners, 0), st.releases, t.min_tracks, t.max_tracks,
+                   n.names
             FROM s.release_group g
             JOIN s.artist_credit a ON a.id = g.ac
             JOIN rg_stats st ON st.rg = g.id
             LEFT JOIN rg_tracks t ON t.rg = g.id
             LEFT JOIN rg_secondary x ON x.rg = g.id
             LEFT JOIN s.rg_listeners l ON l.id = g.id
+            LEFT JOIN rg_labels n ON n.rg = g.id
             ORDER BY coalesce(l.listeners, 0) DESC, st.releases DESC, g.id;
         CREATE TABLE album_type AS SELECT id, name FROM s.release_group_primary_type;
     """)
@@ -152,8 +175,13 @@ def tracks():
             FROM candidates c JOIN songs t ON t.song = c.song
             WHERE c.listeners > 0 AND c.listeners * 10 >= t.listeners AND c.length IS NOT NULL GROUP BY c.song;
         CREATE INDEX temp.spans_song ON spans(song);
+        -- Who wrote the song, as any of its recordings credits them.
+        CREATE TEMP TABLE writers AS {song_writers("s.", "candidates")};
+        CREATE INDEX temp.writers_song ON writers(song);
         -- A recording belongs to every release it appears on: a song dates from the first of them,
         -- and its album is the one it first came out on, an official studio album where there is one.
+        -- A release of the song's own artists comes before anyone else's: a single before the
+        -- compilation that later took the song up.
         {RELEASE_YEAR}
         CREATE TEMP TABLE leader_release AS
             SELECT DISTINCT t.recording, m.release FROM s.track t JOIN s.medium m ON m.id = t.medium
@@ -166,21 +194,30 @@ def tracks():
         CREATE TEMP TABLE recording_album AS
             SELECT recording, gid FROM (
                 SELECT l.recording, g.gid, row_number() OVER (PARTITION BY l.recording ORDER BY
+                    g.ac != c.ac AND NOT EXISTS (SELECT 1 FROM s.artist_credit_name mine JOIN s.artist_credit_name theirs
+                        ON theirs.ac = g.ac AND theirs.artist = mine.artist WHERE mine.ac = c.ac),
                     coalesce(r.status, 0) != 1, CASE g.type WHEN 1 THEN 0 WHEN 3 THEN 1 WHEN 2 THEN 2 ELSE 3 END,
                     x.rg IS NOT NULL, y.year IS NULL, y.year, g.id) AS number
-                FROM leader_release l JOIN s.release r ON r.id = l.release JOIN s.release_group g ON g.id = r.rg
+                FROM leader_release l JOIN s.recording c ON c.id = l.recording
+                JOIN s.release r ON r.id = l.release JOIN s.release_group g ON g.id = r.rg
                 LEFT JOIN release_year y ON y.release = l.release LEFT JOIN rg_secondary x ON x.rg = g.id)
             WHERE number = 1;
         CREATE INDEX temp.recording_album_recording ON recording_album(recording);
         CREATE TABLE track (rank INTEGER PRIMARY KEY, title TEXT, artist TEXT, year INT, length INT, min_length INT, max_length INT,
-                            listeners INT, uses INT, recording INT, album TEXT);
+                            listeners INT, uses INT, recording INT, album TEXT, writers TEXT);
         -- One row per artist and title; its best-known recording gives spelling and length.
         -- Listeners of separate recordings may overlap, so the song takes its leader's count.
-        INSERT INTO track (title, artist, year, length, min_length, max_length, listeners, uses, recording, album)
-            SELECT t.title, t.artist, ry.year, t.length, p.min_length, p.max_length, t.listeners, t.total, t.recording, ra.gid
+        INSERT INTO track (title, artist, year, length, min_length, max_length, listeners, uses, recording, album, writers)
+            SELECT t.title, t.artist, ry.year, t.length, p.min_length, p.max_length, t.listeners, t.total, t.recording, ra.gid, w.names
             FROM songs t LEFT JOIN spans p ON p.song = t.song LEFT JOIN recording_year ry ON ry.recording = t.recording
-            LEFT JOIN recording_album ra ON ra.recording = t.recording
+            LEFT JOIN recording_album ra ON ra.recording = t.recording LEFT JOIN writers w ON w.song = t.song
             ORDER BY t.listeners DESC, t.total DESC;
+        -- Every recording's song, for listing what is on an album.
+        CREATE INDEX track_recording ON track(recording);
+        CREATE TABLE recording_track (recording INTEGER PRIMARY KEY, track INT NOT NULL);
+        INSERT INTO recording_track
+            SELECT c.recording, t.rank FROM candidates c JOIN songs s ON s.song = c.song JOIN track t ON t.recording = s.recording
+            ORDER BY c.recording;
     """)
     db.commit()
     log(f"track rows: {db.execute('SELECT count(*), sum(listeners > 0) FROM track').fetchone()}")
@@ -218,7 +255,6 @@ def artists():
         ALTER TABLE artist ADD COLUMN aliases TEXT;
         UPDATE artist SET aliases = (SELECT group_concat(name, ' ') FROM (
             SELECT DISTINCT name FROM alias WHERE alias.artist = artist.id AND name != artist.name LIMIT 20));
-        ALTER TABLE artist DROP COLUMN id;
     """)
     db.commit()
     log(f"artist rows: {db.execute('SELECT count(*), sum(listeners > 0) FROM artist').fetchone()}")
@@ -299,24 +335,32 @@ TIERS = [("index.db", f"listeners >= {MIN_TRACK_LISTENERS}", "listeners > 0"),
          ("long-tail.db", f"listeners < {MIN_TRACK_LISTENERS}", "listeners = 0")]
 
 
-def sources(db, others_where):
-    """temp.source: the file's artists as artists.db has them, numbered as the file numbers them, which it selects in order."""
-    db.executescript(f"""
-        DROP TABLE IF EXISTS temp.source;
-        CREATE TEMP TABLE source (rank INTEGER PRIMARY KEY, name TEXT, comment TEXT, aliases TEXT);
-        INSERT INTO temp.source (name, comment, aliases) SELECT name, comment, aliases FROM artists.artist WHERE {others_where} ORDER BY rank;
-    """)
+# What each file's rows are found by beyond their names: an artist's aliases, an album's labels, a track's writers.
+# The intermediates keep them, and select a file's rows in the order the file numbers them.
+FOUND_BY = {"artist": ("artists", "name", "aliases", 1), "album": ("albums", "title", "labels", 1), "track": ("tracks", "title", "writers", 0)}
 
 
-def search(db, others_where):
-    """Indexes a file's search text. Needs artists.db attached as artists."""
-    # Only the albums the file suggests are searchable; those its tracks came out on follow them, unindexed.
-    layout.fill(db, "album", "SELECT a.rank, c.name, a.title FROM album a JOIN credit c ON c.id = a.credit "
-                             f"WHERE a.rank <= (SELECT max(rank) FROM album WHERE {others_where}) ORDER BY a.rank")
-    # Aliases make names in other scripts and spellings findable.
-    sources(db, others_where)
-    layout.fill(db, "artist", "SELECT a.rank, a.name, coalesce(s.aliases, '') FROM artist a JOIN temp.source s ON s.rank = a.rank ORDER BY a.rank")
-    layout.fill(db, "track", "SELECT t.rank, c.name, t.title FROM track t JOIN credit c ON c.id = t.credit ORDER BY t.rank")
+def sources(db, tracks_where, others_where):
+    """temp.<table>_source: each table's rows the file indexes, as the intermediates have them, numbered as the file
+    numbers them. Needs the intermediates attached as artists, albums and tracks."""
+    for table, (source, name, found_by, others) in FOUND_BY.items():
+        db.executescript(f"""
+            DROP TABLE IF EXISTS temp.{table}_source;
+            CREATE TEMP TABLE {table}_source (rank INTEGER PRIMARY KEY, name TEXT, found_by TEXT);
+            INSERT INTO temp.{table}_source (name, found_by) SELECT {name}, {found_by} FROM {source}.{table}
+                WHERE {others_where if others else tracks_where} ORDER BY rank;
+        """)
+
+
+def search(db, tracks_where, others_where):
+    """Indexes a file's search text. Needs the intermediates attached as artists, albums and tracks."""
+    sources(db, tracks_where, others_where)
+    # Only the albums the file suggests are searchable, as only they have a source; those its tracks came out on follow them, unindexed.
+    for table, (_, name, _, _) in FOUND_BY.items():
+        named = "t.name" if table == "artist" else f"c.name, t.{name}"
+        credit = "" if table == "artist" else "JOIN credit c ON c.id = t.credit"
+        layout.fill(db, table, f"SELECT t.rank, {named}, coalesce(s.found_by, '') FROM {table} t {credit} "
+                               f"JOIN temp.{table}_source s ON s.rank = t.rank ORDER BY t.rank")
 
 
 def tier(name, tracks_where, others_where):
@@ -360,7 +404,61 @@ def tier(name, tracks_where, others_where):
         FROM (SELECT * FROM tracks.track WHERE {tracks_where}) t JOIN credit c ON c.name = t.artist
         LEFT JOIN album al ON al.mbid = unhex(replace(t.album, '-', '')) ORDER BY t.rank""")
     db.executescript("DROP INDEX album_mbid; DROP INDEX credit_name;")
-    search(db, others_where)
+    search(db, tracks_where, others_where)
+    layout.finish(db, path)
+
+
+def references(db, source, table, where):
+    """SQL for a row's reference from its rank in the intermediate, formatted with the rank. Both files number
+    their rows in the intermediate's order, and the standard index's rows come first in it."""
+    standard, last = db.execute(f"SELECT count(*), max(rank) FROM {source}.{table} WHERE {where}").fetchone()
+    if standard != last:
+        sys.exit(f"{source}.db does not list the standard index's {table}s first")
+    return f"CASE WHEN {{0}} <= {standard} THEN {{0}} * 2 ELSE ({{0}} - {standard}) * 2 + 1 END"
+
+
+def artist_maps():
+    """relations.db: an artist's albums and tracks, and an album's tracks, as rows of the two index files."""
+    path = os.path.join(WORK, "out", "relations.db")
+    db = layout.create(path, layout.RELATIONS)
+    db.executescript("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-3000000;")
+    for source in ("tracks", "albums", "artists", "staging"):
+        db.execute(f"ATTACH '{os.path.join(WORK, source + '.db')}' AS {'s' if source == 'staging' else source}")
+    artist = references(db, "artists", "artist", TIERS[0][2])
+    album = references(db, "albums", "album", TIERS[0][2])
+    track = references(db, "tracks", "track", TIERS[0][1])
+    for bit, (name, _, _) in enumerate(TIERS):
+        with sqlite3.connect(f"file:{os.path.join(WORK, 'out', name)}?mode=ro", uri=True) as index:
+            db.execute("INSERT INTO base VALUES (?, ?, ?, ?)",
+                       (bit, *(index.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("artist", "album", "track"))))
+    # The intermediates are far larger than memory and may be on a slow disk: every join below reads its big
+    # tables in their own order, which CROSS JOIN fixes, and looks up only what fits in memory.
+    steps(db, f"""
+        CREATE TEMP TABLE artist_ref (id INTEGER PRIMARY KEY, ref INT NOT NULL);
+        INSERT INTO artist_ref SELECT a.id, {artist.format("a.rank")} FROM artists.artist a ORDER BY a.id;
+        INSERT INTO artist SELECT unhex(replace(m.gid, '-', '')), r.ref FROM s.artist m JOIN artist_ref r ON r.id = m.id ORDER BY 1;
+        CREATE TEMP TABLE album_ref (gid TEXT PRIMARY KEY, ref INT NOT NULL) WITHOUT ROWID;
+        INSERT INTO album_ref SELECT a.mbid, {album.format("a.rank")} FROM albums.album a ORDER BY a.mbid;
+        -- An album is its release group's artists'; a song its best known recording's.
+        INSERT INTO artist_album
+            SELECT DISTINCT r.ref, b.ref FROM s.release_group g JOIN s.artist_credit_name n ON n.ac = g.ac
+            JOIN artist_ref r ON r.id = n.artist JOIN album_ref b ON b.gid = g.gid ORDER BY 1, 2;
+        -- The songs by their recordings, so the recordings are read in order.
+        INSERT INTO artist_track
+            SELECT DISTINCT r.ref, {track.format("t.rank")} FROM tracks.track t INDEXED BY track_recording
+            CROSS JOIN s.recording c ON c.id = t.recording CROSS JOIN s.artist_credit_name n ON n.ac = c.ac
+            CROSS JOIN artist_ref r ON r.id = n.artist ORDER BY 1, 2;
+        -- An album's songs are those of all its releases, each where a release first has it.
+        CREATE TEMP TABLE recording_song (recording INTEGER PRIMARY KEY, track INT NOT NULL);
+        INSERT INTO recording_song SELECT recording, track FROM tracks.recording_track ORDER BY recording;
+        CREATE TEMP TABLE group_song AS
+            SELECT r.rg, x.track, min(coalesce(m.position, 0) * 100000 + coalesce(k.position, 0)) AS place
+            FROM s.track k CROSS JOIN recording_song x ON x.recording = k.recording
+            CROSS JOIN s.medium m ON m.id = k.medium CROSS JOIN s.release r ON r.id = m.release GROUP BY r.rg, x.track;
+        INSERT INTO album_track
+            SELECT b.ref, row_number() OVER (PARTITION BY b.ref ORDER BY p.place, p.track), {track.format("p.track")}
+            FROM group_song p CROSS JOIN s.release_group g ON g.id = p.rg CROSS JOIN album_ref b ON b.gid = g.gid ORDER BY 1, 2;
+    """)
     layout.finish(db, path)
 
 
@@ -369,30 +467,35 @@ def pack():
     # Whatever nobody listens to waits in the optional long tail.
     for name, tracks_where, others_where in TIERS:
         tier(name, tracks_where, others_where)
+    artist_maps()
 
 
 def reindex():
-    for name, _, others_where in TIERS:
+    for name, tracks_where, others_where in TIERS:
         path = os.path.join(WORK, "out", name)
         shutil.copyfile(path, path + ".part")
         db = sqlite3.connect(path + ".part")
         db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2000000;")
-        db.execute(f"ATTACH '{os.path.join(WORK, 'artists.db')}' AS artists")
-        # artists.db must be the one the file was built from, or aliases would go to the wrong artists.
-        sources(db, others_where)
-        if mismatched := db.execute("""SELECT count(*) FROM artist a FULL JOIN temp.source s ON s.rank = a.rank
-                WHERE a.name IS NOT s.name OR a.comment IS NOT s.comment""").fetchone()[0]:
-            sys.exit(f"{name}: {mismatched:,} artists differ from artists.db's")
-        for table in ("album", "artist", "track"):
+        for source in ("tracks", "albums", "artists"):
+            db.execute(f"ATTACH '{os.path.join(WORK, source + '.db')}' AS {source}")
+        # The intermediates must be the ones the file was built from, or aliases, labels and writers would go to the wrong rows.
+        sources(db, tracks_where, others_where)
+        for table, (source, field, _, _) in FOUND_BY.items():
+            if mismatched := db.execute(f"""SELECT count(*) FROM temp.{table}_source s LEFT JOIN {table} t ON t.rank = s.rank
+                    WHERE t.{field} IS NOT s.name""").fetchone()[0]:
+                sys.exit(f"{name}: {mismatched:,} {table}s differ from {source}.db's")
+        for table in FOUND_BY:
             db.execute(f"DROP TABLE {table}_fts")
-        search(db, others_where)
+        search(db, tracks_where, others_where)
         layout.finish(db, path)
 
 
 STEPS = {"stage": stage, "albums": albums, "tracks": tracks, "artists": artists, "covers": covers,
          "deezer": deezer, "artistlinks": artist_links, "pack": pack}
+# Steps of other steps, for running alone.
+PARTS = {"reindex": reindex, "relations": artist_maps}
 
 if __name__ == "__main__":
     for step in sys.argv[2:] or STEPS:
         log(f"step {step}")
-        (STEPS | {"reindex": reindex})[step]()
+        (STEPS | PARTS)[step]()

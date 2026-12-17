@@ -17,11 +17,13 @@ COLUMNS = {
     "release_group_primary_type": 6, "release_group_secondary_type": 6, "release_group_secondary_type_join": 3,
     "release": 14, "release_country": 5, "release_unknown_country": 4, "medium": 9, "track": 12, "recording": 9,
     "url": 5, "l_release_url": 9, "l_release_group_url": 9, "l_artist_url": 9,
+    "label": 16, "release_label": 5, "link": 11, "link_type": 16, "l_recording_work": 9, "l_artist_work": 9,
     "cover_art_archive.cover_art": 12, "cover_art_archive.cover_art_type": 2, "cover_art_archive.release_group_cover_art": 2,
 }
 RECENT = ["artist", "artist_credit", "artist_credit_name", "release_group", "release_group_primary_type",
           "release_group_secondary_type", "release_group_secondary_type_join", "release", "release_country",
-          "release_unknown_country", "medium", "track", "recording"]
+          "release_unknown_country", "medium", "track", "recording",
+          "label", "release_label", "link", "link_type", "l_recording_work", "l_artist_work"]
 BASE = RECENT + ["artist_alias", "url", "l_release_url", "l_release_group_url", "l_artist_url"]
 COVERS = ["cover_art_archive.cover_art", "cover_art_archive.cover_art_type", "cover_art_archive.release_group_cover_art"]
 ESCAPES = {"\\\\": "\\", "\\t": "\t", "\\n": "\n", "\\r": "\r"}
