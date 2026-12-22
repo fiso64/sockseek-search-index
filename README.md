@@ -21,6 +21,8 @@ Each release has a `manifest-<format>.json` listing the index files, each with t
 
 `build/layout.py` describes the files. When the files or the manifest change in a way Sockseek must know about, change `FORMAT` there and the format Sockseek reads.
 
+Each release repeats the previous one's manifests of older formats, so Sockseek versions that read those keep their last index and can still download it. Keep the releases that hold those files: the `release` of each file in a manifest names them.
+
 ## Building the base index
 
 Requirements: Python 3 with SQLite 3.41 or newer, the `duckdb` package, `curl`, `lbzip2`, `brotli` and `gh`. The build takes a few hours and about 40 GB in its work folder. Point `SQLITE_TMPDIR` at an SSD.

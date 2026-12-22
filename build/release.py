@@ -8,7 +8,8 @@ fetch-base unpacks the latest release's index.db and long-tail.db into <work-dir
 publish compresses <work-dir>/out's files, checks them, writes manifest-<FORMAT>.json and creates a release
 named after the dump in <work-dir>/mbdump/DUMP. A base release has index.db, long-tail.db and relations.db (the
 last two at quality 9 unless given; 5 is about 25 times faster for about 9% more). A recent release has recent.db and
-refers to the latest release's base files, which Sockseek then keeps. Needs brotli, curl, and gh signed in.
+refers to the latest release's base files, which Sockseek then keeps. Either also gets the latest release's manifests
+of older formats, for the Sockseek versions that read those. Needs brotli, curl, and gh signed in.
 """
 import hashlib, json, os, sqlite3, subprocess, sys, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +19,8 @@ from layout import FORMAT, check as check_layout, check_relations, log
 
 REPO = "fiso64/sockseek-search-index"
 DOWNLOADS = f"https://github.com/{REPO}/releases"
+# The format Sockseek 4.0 reads. Every release has a manifest of each format from this one on.
+OLDEST_FORMAT = 4
 # The files with suggestions, and all a base release holds.
 INDEX_FILES = ("index.db", "long-tail.db")
 BASE_FILES = INDEX_FILES + ("relations.db",)
@@ -32,15 +35,24 @@ KNOWN = [("artist", "radiohead", None, "Radiohead"), ("album", "ok computer", "O
          ("album", "sub pop nevermind", "Nevermind", "Nirvana"), ("track", "max martin baby one more time", "…Baby One More Time", "Britney Spears")]
 
 
-def manifest():
-    """The latest release's manifest, or None before the first release of this format."""
+def manifest(format=FORMAT):
+    """The latest release's manifest, or None if it has none of this format."""
     try:
-        with urllib.request.urlopen(f"{DOWNLOADS}/latest/download/manifest-{FORMAT}.json", timeout=60) as response:
+        with urllib.request.urlopen(f"{DOWNLOADS}/latest/download/manifest-{format}.json", timeout=60) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
         raise
+
+
+def older_manifests():
+    """The latest release's manifests of older formats, by file name. Sockseek looks for its format in the latest
+    release only, so each release repeats them; they name the older releases that hold their files."""
+    older = {f"manifest-{format}.json": manifest(format) for format in range(OLDEST_FORMAT, FORMAT)}
+    if lost := [name for name, content in older.items() if content is None]:
+        sys.exit(f"The latest release lacks {', '.join(lost)}, which older Sockseek versions read")
+    return older
 
 
 def sha256(stream):
@@ -142,7 +154,7 @@ def compress(work, tag, name, index, quality):
 def publish(work, build, long_tail_quality):
     with open(os.path.join(work, "mbdump", "DUMP")) as file:
         dump = file.read().strip()
-    previous = manifest()
+    previous, manifests = manifest(), older_manifests()
     check(work, build, previous)
     existing = set(subprocess.run(["gh", "release", "list", "--repo", REPO, "--limit", "1000", "--json", "tagName", "--jq", ".[].tagName"],
                                   check=True, capture_output=True, text=True).stdout.split())
@@ -162,9 +174,11 @@ def publish(work, build, long_tail_quality):
         base = [file for file in previous["files"] if file["name"] in BASE_FILES]
         files = base + [compress(work, tag, "recent.db", "standard", 9)]
         notes = f"Releases added to MusicBrainz up to dump {dump}, on top of the base index of {base[0]['release']}."
-    with open(os.path.join(work, "release", f"manifest-{FORMAT}.json"), "w") as file:
-        json.dump({"version": tag, "musicbrainz": dump, "files": files}, file, indent=2)
-    assets = [os.path.join(work, "release", name) for name in [f"manifest-{FORMAT}.json", *(f["asset"] for f in files if f["release"] == tag)]]
+    manifests[f"manifest-{FORMAT}.json"] = {"version": tag, "musicbrainz": dump, "files": files}
+    for name, content in manifests.items():
+        with open(os.path.join(work, "release", name), "w") as file:
+            json.dump(content, file, indent=2)
+    assets = [os.path.join(work, "release", name) for name in [*manifests, *(f["asset"] for f in files if f["release"] == tag)]]
     subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--title", f"Search index {tag}", "--notes", notes], check=True)
     log(f"published {tag}")
 
