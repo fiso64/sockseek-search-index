@@ -1,8 +1,8 @@
 """MusicBrainz's full export: which dump is the latest, and the tables a build reads from it.
 
-usage: dump.py <work-dir> base|recent [dump]
+usage: dump.py <work-dir> [dump]
 Streams the dump (the latest unless named) through lbzip2 and tar, checks it against MusicBrainz's SHA256SUMS,
-and keeps only the tables the build reads: <work-dir>/mbdump, and the Cover Art Archive's in <work-dir>/caa/mbdump. Writes the dump's name to <work-dir>/mbdump/DUMP. Needs curl, lbzip2 and tar.
+and keeps only the tables the builds read: <work-dir>/mbdump, and the Cover Art Archive's in <work-dir>/caa/mbdump. Writes the dump's name to <work-dir>/mbdump/DUMP. Needs curl, lbzip2 and tar.
 """
 import hashlib, os, re, subprocess, sys, urllib.request
 
@@ -20,12 +20,8 @@ COLUMNS = {
     "label": 16, "release_label": 5, "link": 11, "link_type": 16, "l_recording_work": 9, "l_artist_work": 9,
     "cover_art_archive.cover_art": 12, "cover_art_archive.cover_art_type": 2, "cover_art_archive.release_group_cover_art": 2,
 }
-RECENT = ["artist", "artist_credit", "artist_credit_name", "release_group", "release_group_primary_type",
-          "release_group_secondary_type", "release_group_secondary_type_join", "release", "release_country",
-          "release_unknown_country", "medium", "track", "recording",
-          "label", "release_label", "link", "link_type", "l_recording_work", "l_artist_work"]
-BASE = RECENT + ["artist_alias", "url", "l_release_url", "l_release_group_url", "l_artist_url"]
-COVERS = ["cover_art_archive.cover_art", "cover_art_archive.cover_art_type", "cover_art_archive.release_group_cover_art"]
+TABLES = [name for name in COLUMNS if not name.startswith("cover_art_archive.")]
+COVERS = [name for name in COLUMNS if name not in TABLES]
 ESCAPES = {"\\\\": "\\", "\\t": "\t", "\\n": "\n", "\\r": "\r"}
 
 
@@ -82,9 +78,9 @@ def fetch(dump, archive, members, target):
 
 
 if __name__ == "__main__":
-    work, build = sys.argv[1], sys.argv[2]
-    dump = sys.argv[3] if len(sys.argv) > 3 else latest()
-    fetch(dump, "mbdump.tar.bz2", BASE if build == "base" else RECENT, work)
+    work = sys.argv[1]
+    dump = sys.argv[2] if len(sys.argv) > 2 else latest()
+    fetch(dump, "mbdump.tar.bz2", TABLES, work)
     fetch(dump, "mbdump-cover-art-archive.tar.bz2", COVERS, os.path.join(work, "caa"))
     with open(os.path.join(work, "mbdump", "DUMP"), "w") as file:
         file.write(dump)

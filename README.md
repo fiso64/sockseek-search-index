@@ -29,7 +29,7 @@ Requirements: Python 3 with SQLite 3.41 or newer, the `duckdb` package, `curl`, 
 
 ```sh
 work=/path/to/work
-python3 build/dump.py "$work" base
+python3 build/dump.py "$work"
 SQLITE_TMPDIR=/path/on/ssd python3 build/base.py "$work"
 python3 build/release.py publish "$work" base
 ```

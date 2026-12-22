@@ -34,7 +34,7 @@ jobs:
         if: steps.dump.outputs.dump
         run: |
           work="$RUNNER_TEMP/work"
-          python3 build/dump.py "$work" recent "${{ steps.dump.outputs.dump }}"
+          python3 build/dump.py "$work" "${{ steps.dump.outputs.dump }}"
           python3 build/release.py fetch-base "$work"
           python3 build/recent.py "$work"
           python3 build/release.py publish "$work" recent

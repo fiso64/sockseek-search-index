@@ -4,7 +4,7 @@ usage: release.py pending
        release.py fetch-base <work-dir>
        release.py publish <work-dir> base|recent [long-tail-quality]
 pending prints dump=<name> when MusicBrainz has a dump newer than the latest release was built from.
-fetch-base unpacks the latest release's index.db and long-tail.db into <work-dir>/base.
+fetch-base unpacks the latest release's base files into <work-dir>/base.
 publish compresses <work-dir>/out's files, checks them, writes manifest-<FORMAT>.json and creates a release
 named after the dump in <work-dir>/mbdump/DUMP. A base release has index.db, long-tail.db and relations.db (the
 last two at quality 9 unless given; 5 is about 25 times faster for about 9% more). A recent release has recent.db and
@@ -71,7 +71,7 @@ def pending():
 def fetch_base(work):
     os.makedirs(os.path.join(work, "base"), exist_ok=True)
     for file in manifest()["files"]:
-        if file["name"] not in INDEX_FILES:
+        if file["name"] not in BASE_FILES:
             continue
         path = os.path.join(work, "base", file["name"])
         with open(path, "wb") as output:

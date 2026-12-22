@@ -5,7 +5,7 @@ Steps, in order, all by default: stage albums tracks artists covers deezer artis
 never run by default, only rebuilds <work-dir>/out's search text, after a change to fold.py: it needs the files
 in <work-dir>/out and the build's albums.db, tracks.db and artists.db. The relations step is the part of pack
 that writes relations.db.
-Reads <work-dir>/mbdump and <work-dir>/caa/mbdump (dump.py <work-dir> base) and <work-dir>/listeners.db
+Reads <work-dir>/mbdump and <work-dir>/caa/mbdump (dump.py <work-dir>) and <work-dir>/listeners.db
 (listeners.py). Writes intermediates to <work-dir> and the index to <work-dir>/out/index.db and long-tail.db:
 index.db holds the artists and albums somebody listens to and the tracks at least MIN_TRACK_LISTENERS people do;
 long-tail.db everything else. relations.db says which of the two files' albums and tracks are whose. Takes a few hours and about 40 GB. Set SQLITE_TMPDIR to an SSD: the big sorts
@@ -15,9 +15,10 @@ import os, re, shutil, sqlite3, sys
 
 import layout
 from covers import album_covers
-from dump import fields, rows
+from deezer import album_deezer, artist_deezer, deezer_urls
+from dump import rows
 from layout import log
-from names import album_labels, song_writers
+from names import album_labels, artist_aliases, song_writers
 
 MIN_TRACK_LISTENERS = 10
 # The standard index keeps MBIDs only where they matter: for the best known artists Deezer does not link.
@@ -234,7 +235,7 @@ def artists():
     db.executemany("INSERT INTO alias VALUES (?, ?)", rows(os.path.join(MBDUMP, "artist_alias"), [1, 2]))
     db.executemany("INSERT INTO credit VALUES (?, ?)", rows(os.path.join(MBDUMP, "artist_credit_name"), [0, 2]))
     log("loaded artists, aliases and credits")
-    db.executescript("""
+    db.executescript(f"""
         CREATE INDEX temp.credit_ac ON credit(ac);
         CREATE INDEX temp.alias_artist ON alias(artist);
         -- An artist is as well known as their best known release group or recording, credited alone or with others.
@@ -245,16 +246,16 @@ def artists():
             SELECT c.artist, max(l.listeners) FROM s.recording r
             JOIN s.recording_listeners l ON l.id = r.id JOIN credit c ON c.ac = r.ac GROUP BY c.artist;
         CREATE TABLE artist (rank INTEGER PRIMARY KEY, name TEXT, comment TEXT, listeners INT, id INT);
-        -- Various Artists (id 1) and special purpose artists such as [unknown] name nobody.
+        -- Various Artists (id 1) and special purpose artists such as [unknown] name nobody. Their comments say so;
+        -- brackets do not, as in [Alexandros].
         INSERT INTO artist (name, comment, listeners, id)
             SELECT a.name, nullif(a.comment, ''), coalesce(k.listeners, 0), a.id FROM artist_raw a
             LEFT JOIN (SELECT artist, max(listeners) AS listeners FROM known GROUP BY artist) k ON k.artist = a.id
-            WHERE a.id != 1 AND a.name NOT LIKE '[%]'
+            WHERE a.id != 1 AND a.comment NOT LIKE 'special purpose artist%'
             ORDER BY coalesce(k.listeners, 0) DESC, a.id;
         -- Aliases make names in other scripts and spellings findable.
         ALTER TABLE artist ADD COLUMN aliases TEXT;
-        UPDATE artist SET aliases = (SELECT group_concat(name, ' ') FROM (
-            SELECT DISTINCT name FROM alias WHERE alias.artist = artist.id AND name != artist.name LIMIT 20));
+        UPDATE artist SET aliases = {artist_aliases("artist")};
     """)
     db.commit()
     log(f"artist rows: {db.execute('SELECT count(*), sum(listeners > 0) FROM artist').fetchone()}")
@@ -270,61 +271,23 @@ def covers():
     log(f"album covers: {count:,}")
 
 
-def deezer_links(kind):
-    """URL id -> Deezer id, for MusicBrainz's links to Deezer albums or artists."""
-    pattern = re.compile(rf"https?://(?:www\.)?deezer\.com/(?:[a-z]{{2}}/)?{kind}/(\d+)$")
-    return {parts[0]: int(match.group(1)) for parts in fields(os.path.join(MBDUMP, "url")) if (match := pattern.match(parts[2]))}
-
-
-def relations(table):
-    """(entity id, url id) of a l_<entity>_url table."""
-    return ((parts[2], parts[3]) for parts in fields(os.path.join(MBDUMP, table)))
-
-
 def deezer():
-    """Each album's Deezer album, when MusicBrainz links one: the album's own link, else its earliest linked release's."""
     db = connect("albums.db", fresh=False)
-    db.executescript("""
-        DROP TABLE IF EXISTS album_deezer;
-        CREATE TEMP TABLE deezer_url (url INTEGER PRIMARY KEY, album INT);
-        CREATE TEMP TABLE release_url (release INT, url INT);
-        CREATE TEMP TABLE group_url (rg INT, url INT);
-    """)
-    db.executemany("INSERT INTO deezer_url VALUES (?, ?)", deezer_links("album").items())
-    db.executemany("INSERT INTO release_url VALUES (?, ?)", relations("l_release_url"))
-    db.executemany("INSERT INTO group_url VALUES (?, ?)", relations("l_release_group_url"))
-    log("loaded Deezer links")
-    db.executescript(f"""
-        {RELEASE_YEAR}
-        CREATE TABLE album_deezer (mbid TEXT PRIMARY KEY, deezer INT NOT NULL) WITHOUT ROWID;
-        INSERT INTO album_deezer
-            SELECT g.gid, d.album FROM (
-                SELECT rg, album, row_number() OVER (PARTITION BY rg ORDER BY preference, year IS NULL, year, album) AS number FROM (
-                    SELECT u.rg, d.album, 0 AS preference, NULL AS year FROM group_url u JOIN deezer_url d ON d.url = u.url
-                    UNION ALL
-                    SELECT r.rg, d.album, 1, y.year FROM release_url u JOIN deezer_url d ON d.url = u.url
-                    JOIN s.release r ON r.id = u.release LEFT JOIN release_year y ON y.release = r.id)) d
-            JOIN s.release_group g ON g.id = d.rg
-            WHERE d.number = 1;
-    """)
+    db.executescript(RELEASE_YEAR)
+    count = album_deezer(db, MBDUMP, deezer_urls(MBDUMP), "s.release", "release_year", "s.release_group")
     db.commit()
-    log(f"albums with a Deezer link: {db.execute('SELECT count(*) FROM album_deezer').fetchone()[0]:,}")
+    log(f"albums with a Deezer link: {count:,}")
 
 
 def artist_links():
-    """Each artist's MBID and Deezer artist (the lowest, when MusicBrainz links several), keyed by name and
-    disambiguation, which MusicBrainz keeps unique."""
+    """Each artist's MBID and Deezer artist, keyed by name and disambiguation, which MusicBrainz keeps unique."""
     db = sqlite3.connect(os.path.join(WORK, "artists.db"))
     db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-1000000; DROP TABLE IF EXISTS artist_link;")
-    urls = deezer_links("artist")
-    linked = {}
-    for artist, url in relations("l_artist_url"):
-        if (found := urls.get(url)) is not None:
-            linked[artist] = min(found, linked.get(artist, found))
+    linked = artist_deezer(MBDUMP, deezer_urls(MBDUMP))
     log(f"artists with a Deezer link: {len(linked):,}")
     db.execute("CREATE TABLE artist_link (name TEXT NOT NULL, comment TEXT, mbid TEXT NOT NULL, deezer INT)")
     db.executemany("INSERT INTO artist_link VALUES (?, ?, ?, ?)",
-                   ((name, comment or None, mbid, linked.get(id)) for id, mbid, name, comment in rows(os.path.join(MBDUMP, "artist"), [0, 1, 2, 13])))
+                   ((name, comment or None, mbid, linked.get(int(id))) for id, mbid, name, comment in rows(os.path.join(MBDUMP, "artist"), [0, 1, 2, 13])))
     db.execute("CREATE INDEX artist_link_name ON artist_link(name, comment)")
     db.commit()
     log(f"artist links: {db.execute('SELECT count(*) FROM artist_link').fetchone()[0]:,}")

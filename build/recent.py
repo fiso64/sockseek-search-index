@@ -2,20 +2,21 @@
 release is suggested days after it is added rather than at the next base build.
 
 usage: recent.py <work-dir>
-Reads <work-dir>/mbdump (dump.py <work-dir> recent) and the base index's files in <work-dir>/base
+Reads <work-dir>/mbdump (dump.py <work-dir>) and the base index's files in <work-dir>/base
 (release.py fetch-base); writes <work-dir>/out/recent.db, in the base files' layout. A release is new when
 its release group is in no base file. Nobody has listened to a new release yet: it ranks as a share of its
 best known artist's listeners, so a well known artist's new album comes first. The file also says which
-artists its albums and tracks are by, for Sockseek's artist downloads. Albums carry their Cover Art
-Archive image; their Deezer albums are left to Sockseek's search, as reading the dump's links costs more.
+artists its albums and tracks are by, for Sockseek's artist downloads. Covers, pictures and aliases are as in
+the base files.
 """
 import os, sqlite3, sys, uuid
 
 import layout
 from covers import album_covers
+from deezer import album_deezer, artist_deezer, deezer_urls
 from dump import rows
 from layout import log
-from names import album_labels, song_writers
+from names import album_labels, artist_aliases, song_writers
 
 # A new album ranks as if a quarter of its artist's listeners had heard it, a new song as if a tenth had.
 ALBUM_SHARE, TRACK_SHARE = 4, 10
@@ -78,6 +79,7 @@ def stage(db):
     artists = {artist for (artist,) in db.execute("SELECT artist FROM artist_credit_name UNION SELECT artist FROM l_artist_work")}
     load(db, "artist", "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, comment TEXT",
          rows(table("artist"), [0, 1, 2, 13], lambda p: int(p[0]) in artists))
+    load(db, "alias", "artist INT, name TEXT", rows(table("artist_alias"), [1, 2], lambda p: int(p[1]) in artists))
     log(f"new releases: {len(releases):,}, recordings: {len(recordings):,}, artists: {len(artists):,}")
 
 
@@ -85,17 +87,21 @@ def rank(db):
     """The new albums, songs and artists, with their estimated listeners, as the base build ranks them."""
     for number, base in enumerate(bases):
         db.execute(f"ATTACH '{base}' AS base{number}")
+    db.execute(f"ATTACH '{os.path.join(work, 'base', 'relations.db')}' AS relations")
     db.executescript(f"""
         CREATE INDEX release_rg ON release(rg);
         CREATE INDEX medium_release ON medium(release);
         CREATE INDEX track_medium ON track(medium);
         CREATE INDEX credit_name_ac ON artist_credit_name(ac);
+        CREATE INDEX alias_artist ON alias(artist);
         CREATE TABLE first_year AS SELECT release, min(year) AS year FROM release_year WHERE year IS NOT NULL GROUP BY release;
-        -- An artist is as well known as the base index says; a credit as its best known artist.
+        -- An artist is as well known as the base index says; a credit as its best known artist. relations.db has the
+        -- base's artists by MBID: names and comments are shared, and edited after the base was built.
         CREATE TABLE known_artist AS
-            SELECT a.id, max(b.listeners) AS listeners FROM artist a JOIN (
-                SELECT name, comment, listeners FROM base0.artist UNION ALL SELECT name, comment, listeners FROM base1.artist) b
-            ON b.name = a.name AND b.comment IS nullif(a.comment, '') GROUP BY a.id;
+            SELECT a.id, coalesce(b0.listeners, b1.listeners) AS listeners FROM artist a
+            JOIN relations.artist r ON r.mbid = unhex(replace(a.gid, '-', ''))
+            LEFT JOIN base0.artist b0 ON r.ref % 2 = 0 AND b0.rank = r.ref / 2
+            LEFT JOIN base1.artist b1 ON r.ref % 2 = 1 AND b1.rank = r.ref / 2;
         CREATE TABLE credit_listeners AS
             SELECT n.ac, max(coalesce(k.listeners, 0)) AS listeners FROM artist_credit_name n
             LEFT JOIN known_artist k ON k.id = n.artist GROUP BY n.ac;
@@ -145,16 +151,19 @@ def rank(db):
             WHERE lower(c.name) || char(10) || lower(t.title) IN (SELECT song FROM new_song));
         ALTER TABLE new_song ADD COLUMN writers TEXT;
         UPDATE new_song SET writers = w.names FROM ({song_writers("", "new_song")}) w WHERE w.song = new_song.song;
-        -- The new albums' and songs' artists the base index does not know by name; Various Artists and special
-        -- purpose artists such as [unknown] name nobody.
+        -- The new albums' and songs' artists added after the base was built. MusicBrainz numbers artists as they are
+        -- added; an older one the base lacks was left out of it, as Various Artists is.
         CREATE TABLE new_artist AS
-            SELECT a.id, a.gid, a.name, nullif(a.comment, '') AS comment FROM artist a
-            WHERE a.id != 1 AND a.name NOT LIKE '[%]' AND a.id NOT IN (SELECT id FROM known_artist)
+            SELECT a.id, a.gid, a.name, nullif(a.comment, '') AS comment, {artist_aliases("a")} AS aliases FROM artist a
+            WHERE a.id > (SELECT max(id) FROM known_artist)
             AND a.id IN (SELECT artist FROM artist_credit_name WHERE ac IN (SELECT ac FROM new_album UNION SELECT ac FROM new_song));
     """)
     covers = album_covers(db, os.path.join(work, "caa", "mbdump"), "release", "first_year", "release_group",
                           {id for (id,) in db.execute("SELECT id FROM release")})
-    log(f"new album covers: {covers:,}")
+    urls = deezer_urls(mbdump)
+    load(db, "artist_deezer", "id INTEGER PRIMARY KEY, deezer INT", artist_deezer(mbdump, urls).items())
+    links = album_deezer(db, mbdump, urls, "release", "first_year", "release_group")
+    log(f"new album covers: {covers:,}, Deezer links: {links:,}")
     log(f"new albums, songs and artists: {[db.execute(f'SELECT count(*) FROM new_{kind}').fetchone()[0] for kind in ('album', 'song', 'artist')]}")
 
 
@@ -166,13 +175,15 @@ def pack(staged, path):
             GROUP BY artist ORDER BY max(listeners) DESC;
         CREATE INDEX credit_name ON credit(name);
         INSERT INTO album_type SELECT id, name FROM s.release_group_primary_type;
-        INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image)
+        INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image, deezer)
             SELECT a.title, c.id, a.year, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners,
-                   unhex(replace(a.gid, '-', '')), unhex(replace(v.release, '-', '')), v.image
+                   unhex(replace(a.gid, '-', '')), unhex(replace(v.release, '-', '')), v.image, z.deezer
             FROM s.new_album a JOIN credit c ON c.name = a.artist LEFT JOIN s.album_cover v ON v.mbid = a.gid
+            LEFT JOIN s.album_deezer z ON z.mbid = a.gid
             ORDER BY a.listeners DESC, a.id;
-        INSERT INTO artist (name, comment, listeners, mbid)
-            SELECT name, comment, 0, unhex(replace(gid, '-', '')) FROM s.new_artist ORDER BY id;
+        INSERT INTO artist (name, comment, listeners, mbid, deezer)
+            SELECT a.name, a.comment, 0, unhex(replace(a.gid, '-', '')), d.deezer
+            FROM s.new_artist a LEFT JOIN s.artist_deezer d ON d.id = a.id ORDER BY a.id;
         CREATE INDEX album_mbid ON album(mbid);
         INSERT INTO track (title, credit, year, album, length, shorter, longer, listeners)
             SELECT t.title, c.id, t.year, al.rank, round(t.length / 1000.0), 0, 0, t.listeners
@@ -182,12 +193,14 @@ def pack(staged, path):
         DROP INDEX album_mbid;
         DROP INDEX credit_name;
     """)
-    # Labels and writers, numbered as the albums and tracks are.
+    # Labels, writers and aliases, numbered as the albums, tracks and artists are.
     db.executescript("""
         CREATE TEMP TABLE album_source (rank INTEGER PRIMARY KEY, found_by TEXT);
         INSERT INTO album_source (found_by) SELECT labels FROM s.new_album ORDER BY listeners DESC, id;
         CREATE TEMP TABLE track_source (rank INTEGER PRIMARY KEY, found_by TEXT);
         INSERT INTO track_source (found_by) SELECT writers FROM s.new_song ORDER BY listeners DESC, recording;
+        CREATE TEMP TABLE artist_source (rank INTEGER PRIMARY KEY, found_by TEXT);
+        INSERT INTO artist_source (found_by) SELECT aliases FROM s.new_artist ORDER BY id;
     """)
     # Whose the new albums and songs are: their credits' artists.
     db.executescript(layout.RECENT_RELATIONS + """
@@ -202,7 +215,7 @@ def pack(staged, path):
     """)
     layout.fill(db, "album", "SELECT a.rank, c.name, a.title, coalesce(s.found_by, '') FROM album a JOIN credit c ON c.id = a.credit "
                              "JOIN album_source s ON s.rank = a.rank ORDER BY a.rank")
-    layout.fill(db, "artist", "SELECT rank, name FROM artist ORDER BY rank")
+    layout.fill(db, "artist", "SELECT a.rank, a.name, coalesce(s.found_by, '') FROM artist a JOIN artist_source s ON s.rank = a.rank ORDER BY a.rank")
     layout.fill(db, "track", "SELECT t.rank, c.name, t.title, coalesce(s.found_by, '') FROM track t JOIN credit c ON c.id = t.credit "
                              "JOIN track_source s ON s.rank = t.rank ORDER BY t.rank")
     layout.finish(db, path)

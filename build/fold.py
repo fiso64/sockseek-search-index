@@ -5,7 +5,8 @@ import re, unicodedata
 # Letters that are not accented forms, so Unicode decomposition leaves them alone.
 # Python lower-cases a final Σ to ς, Sockseek to σ: both fold it to σ.
 LETTERS = str.maketrans({"æ": "ae", "œ": "oe", "ø": "o", "ß": "ss", "đ": "d", "ð": "d", "þ": "th", "ł": "l", "ı": "i", "ς": "σ"})
-WORD = re.compile(r"\w+")
+# The index splits names at underscores, which \w has.
+WORD = re.compile(r"[^\W_]+")
 SPACE_SEPARATED = re.compile(r"\S+")
 # Symbols standing in for letters, as in Ke$ha, P!nk or $uicideboy$: $ beside a letter, ! between letters.
 DOLLAR = re.compile(r"(?<=[^\W\d_])\$|\$(?=[^\W\d_])")

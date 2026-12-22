@@ -1,4 +1,4 @@
-"""The names a release is found by without showing them: an album's labels and a song's writers.
+"""The names a suggestion is found by without showing them: an album's labels, a song's writers and an artist's aliases.
 
 Both builds read them from their own copies of the dump's tables: the base from its staging schema, the recent
 build from its own. A name the credited artist already holds adds nothing. At most CAP names, those on the most
@@ -6,6 +6,12 @@ releases or recordings, keep a row from being found by everyone who ever reissue
 """
 CAP = 10
 WRITERS = ("composer", "lyricist", "writer", "librettist")
+
+
+def artist_aliases(artists):
+    """SQL for the aliases of a row of artists(id, name), from alias(artist, name)."""
+    return f"""(SELECT group_concat(name, ' ') FROM (
+            SELECT DISTINCT name FROM alias WHERE alias.artist = {artists}.id AND name != {artists}.name LIMIT 20))"""
 
 
 def capped(rows, key):
@@ -16,11 +22,11 @@ def capped(rows, key):
 
 
 def album_labels(schema):
-    """rg, names: the labels of a release group's releases. [no label] and its like name nobody."""
+    """rg, names: the labels of a release group's releases. [no label] and [unknown] name nobody."""
     return capped(f"""SELECT r.rg, l.name, count(*) AS uses FROM {schema}release_label rl
                 JOIN {schema}release r ON r.id = rl.release JOIN {schema}label l ON l.id = rl.label
                 JOIN {schema}release_group g ON g.id = r.rg JOIN {schema}artist_credit a ON a.id = g.ac
-                WHERE l.name NOT LIKE '[%]' AND instr(lower(a.name), lower(l.name)) = 0 GROUP BY r.rg, l.name""", "rg")
+                WHERE l.name NOT IN ('[no label]', '[unknown]') AND instr(lower(a.name), lower(l.name)) = 0 GROUP BY r.rg, l.name""", "rg")
 
 
 def song_writers(schema, recordings):
