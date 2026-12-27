@@ -21,7 +21,7 @@ Each release has a `manifest-<format>.json` listing the index files, each with t
 
 `build/layout.py` describes the files. When the files or the manifest change in a way Sockseek must know about, change `FORMAT` there and the format Sockseek reads.
 
-Each release repeats the previous one's manifests of older formats, so Sockseek versions that read those keep their last index and can still download it. Keep the releases that hold those files: the `release` of each file in a manifest names them.
+When the readers of an older format can read the new files too, a release has a manifest of each format from `READABLE_FROM` in `build/release.py` on. It repeats the previous release's manifests of formats before that, so Sockseek versions that read those keep their last index and can still download it. Keep the releases that hold those files: the `release` of each file in a manifest names them.
 
 ## Building the base index
 

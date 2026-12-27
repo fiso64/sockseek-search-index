@@ -4,9 +4,9 @@ picked for the album, else the earliest release with a front image. Reads the ar
 from dump import rows
 
 
-def album_covers(db, caa, releases, years, groups, wanted=None):
+def album_covers(db, caa, releases, dates, groups, wanted=None):
     """Creates album_cover(mbid, release, image) in db from the tables named: releases(id, rg, gid),
-    years(release, year) and groups(id, gid). wanted limits the archive's rows read to these release ids."""
+    dates(release, date) and groups(id, gid). wanted limits the archive's rows read to these release ids."""
     keep = (lambda id: True) if wanted is None else (lambda id: int(id) in wanted)
     db.executescript("""
         DROP TABLE IF EXISTS album_cover;
@@ -30,10 +30,10 @@ def album_covers(db, caa, releases, years, groups, wanted=None):
         CREATE TABLE album_cover (mbid TEXT PRIMARY KEY, release TEXT NOT NULL, image INT NOT NULL) WITHOUT ROWID;
         INSERT INTO album_cover
             SELECT g.gid, r.gid, f.image FROM (
-                SELECT r.rg, r.id, row_number() OVER (PARTITION BY r.rg ORDER BY c.release IS NULL, y.year IS NULL, y.year, r.id) AS number
+                SELECT r.rg, r.id, row_number() OVER (PARTITION BY r.rg ORDER BY c.release IS NULL, y.date IS NULL, y.date, r.id) AS number
                 FROM release_front f0 JOIN {releases} r ON r.id = f0.release
                 LEFT JOIN chosen c ON c.rg = r.rg AND c.release = r.id
-                LEFT JOIN {years} y ON y.release = r.id) best
+                LEFT JOIN {dates} y ON y.release = r.id) best
             JOIN release_front f ON f.release = best.id
             JOIN {releases} r ON r.id = best.id
             JOIN {groups} g ON g.id = best.rg

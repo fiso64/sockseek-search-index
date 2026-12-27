@@ -21,6 +21,8 @@ REPO = "fiso64/sockseek-search-index"
 DOWNLOADS = f"https://github.com/{REPO}/releases"
 # The format Sockseek 4.0 reads. Every release has a manifest of each format from this one on.
 OLDEST_FORMAT = 4
+# The oldest format whose readers can read the files of this one: format 5 only added dates.
+READABLE_FROM = 4
 # The files with suggestions, and all a base release holds.
 INDEX_FILES = ("index.db", "long-tail.db")
 BASE_FILES = INDEX_FILES + ("relations.db",)
@@ -47,9 +49,9 @@ def manifest(format=FORMAT):
 
 
 def older_manifests():
-    """The latest release's manifests of older formats, by file name. Sockseek looks for its format in the latest
+    """The latest release's manifests of formats that cannot read the new files, by file name. Sockseek looks for its format in the latest
     release only, so each release repeats them; they name the older releases that hold their files."""
-    older = {f"manifest-{format}.json": manifest(format) for format in range(OLDEST_FORMAT, FORMAT)}
+    older = {f"manifest-{format}.json": manifest(format) for format in range(OLDEST_FORMAT, READABLE_FROM)}
     if lost := [name for name, content in older.items() if content is None]:
         sys.exit(f"The latest release lacks {', '.join(lost)}, which older Sockseek versions read")
     return older
@@ -174,7 +176,8 @@ def publish(work, build, long_tail_quality):
         base = [file for file in previous["files"] if file["name"] in BASE_FILES]
         files = base + [compress(work, tag, "recent.db", "standard", 9)]
         notes = f"Releases added to MusicBrainz up to dump {dump}, on top of the base index of {base[0]['release']}."
-    manifests[f"manifest-{FORMAT}.json"] = {"version": tag, "musicbrainz": dump, "files": files}
+    for format in range(READABLE_FROM, FORMAT + 1):
+        manifests[f"manifest-{format}.json"] = {"version": tag, "musicbrainz": dump, "files": files}
     for name, content in manifests.items():
         with open(os.path.join(work, "release", name), "w") as file:
             json.dump(content, file, indent=2)

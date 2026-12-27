@@ -15,7 +15,7 @@ import layout
 from covers import album_covers
 from deezer import album_deezer, artist_deezer, deezer_urls
 from dump import rows
-from layout import log
+from layout import SORTED_DATE, log, stored_date
 from names import album_labels, artist_aliases, song_writers
 
 # A new album ranks as if a quarter of its artist's listeners had heard it, a new song as if a tenth had.
@@ -50,9 +50,9 @@ def stage(db):
     new = {id for (id,) in db.execute("SELECT id FROM release_group")}
     load(db, "release", "id INTEGER PRIMARY KEY, rg INT, status INT, gid TEXT", rows(table("release"), [0, 4, 5, 1], lambda p: int(p[4]) in new))
     releases = {id for (id,) in db.execute("SELECT id FROM release")}
-    load(db, "release_year", "release INT, year INT",
-         [*rows(table("release_country"), [0, 2], lambda p: int(p[0]) in releases),
-          *rows(table("release_unknown_country"), [0, 1], lambda p: int(p[0]) in releases)])
+    load(db, "release_event", "release INT, year INT, month INT, day INT",
+         [*rows(table("release_country"), [0, 2, 3, 4], lambda p: int(p[0]) in releases),
+          *rows(table("release_unknown_country"), [0, 1, 2, 3], lambda p: int(p[0]) in releases)])
     load(db, "medium", "id INTEGER PRIMARY KEY, release INT, track_count INT", rows(table("medium"), [0, 1, 7], lambda p: int(p[1]) in releases))
     mediums = {id for (id,) in db.execute("SELECT id FROM medium")}
     load(db, "track", "recording INT, medium INT", rows(table("track"), [2, 3], lambda p: int(p[3]) in mediums))
@@ -94,7 +94,7 @@ def rank(db):
         CREATE INDEX track_medium ON track(medium);
         CREATE INDEX credit_name_ac ON artist_credit_name(ac);
         CREATE INDEX alias_artist ON alias(artist);
-        CREATE TABLE first_year AS SELECT release, min(year) AS year FROM release_year WHERE year IS NOT NULL GROUP BY release;
+        CREATE TABLE first_date AS SELECT release, min({SORTED_DATE}) AS date FROM release_event WHERE year IS NOT NULL GROUP BY release;
         -- An artist is as well known as the base index says; a credit as its best known artist. relations.db has the
         -- base's artists by MBID: names and comments are shared, and edited after the base was built.
         CREATE TABLE known_artist AS
@@ -109,12 +109,12 @@ def rank(db):
         CREATE TABLE counts AS
             SELECT r.rg, t.tracks, count(*) AS n FROM release r JOIN release_tracks t ON t.release = r.id GROUP BY r.rg, t.tracks;
         CREATE TABLE new_album AS
-            SELECT g.id, g.gid, g.ac, g.name AS title, c.name AS artist, g.type, x.secondary, s.bootleg, s.year, t.min_tracks, t.max_tracks,
+            SELECT g.id, g.gid, g.ac, g.name AS title, c.name AS artist, g.type, x.secondary, s.bootleg, {stored_date("s.date")} AS date, t.min_tracks, t.max_tracks,
                    coalesce(l.listeners, 0) / {ALBUM_SHARE} AS listeners, n.names AS labels
             FROM release_group g JOIN artist_credit c ON c.id = g.ac
             LEFT JOIN ({album_labels("")}) n ON n.rg = g.id
-            JOIN (SELECT r.rg, min(coalesce(r.status, 0) = 3) AS bootleg, min(y.year) AS year
-                  FROM release r LEFT JOIN first_year y ON y.release = r.id GROUP BY r.rg) s ON s.rg = g.id
+            JOIN (SELECT r.rg, min(coalesce(r.status, 0) = 3) AS bootleg, min(y.date) AS date
+                  FROM release r LEFT JOIN first_date y ON y.release = r.id GROUP BY r.rg) s ON s.rg = g.id
             LEFT JOIN (SELECT rg, min(tracks) AS min_tracks, max(tracks) AS max_tracks FROM (
                     SELECT rg, tracks, n, sum(n) OVER (PARTITION BY rg) AS total,
                            row_number() OVER (PARTITION BY rg ORDER BY n DESC, tracks) AS number FROM counts)
@@ -122,23 +122,27 @@ def rank(db):
             LEFT JOIN (SELECT j.rg, group_concat(t.name, '+') AS secondary FROM release_group_secondary_type_join j
                        JOIN release_group_secondary_type t ON t.id = j.st GROUP BY j.rg) x ON x.rg = g.id
             LEFT JOIN credit_listeners l ON l.ac = g.ac;
-        -- A song's album is its first new one, its artist's own and an official studio album where there is one.
+        -- A song's album is its first new one, its artist's own and an official studio album where there is one, and a
+        -- bootleg only where there is nothing else.
         CREATE TABLE song_album AS
-            SELECT recording, rg, year FROM (
-                SELECT t.recording, r.rg, y.year, row_number() OVER (PARTITION BY t.recording ORDER BY
+            SELECT recording, rg, date FROM (
+                SELECT t.recording, r.rg, y.date, row_number() OVER (PARTITION BY t.recording ORDER BY coalesce(r.status, 0) = 3,
                     g.ac != c.ac AND NOT EXISTS (SELECT 1 FROM artist_credit_name mine JOIN artist_credit_name theirs
                         ON theirs.artist = mine.artist WHERE mine.ac = c.ac AND theirs.ac = g.ac),
                     coalesce(r.status, 0) != 1, CASE g.type WHEN 1 THEN 0 WHEN 3 THEN 1 WHEN 2 THEN 2 ELSE 3 END,
-                    x.rg IS NOT NULL, y.year IS NULL, y.year, g.id) AS number
+                    x.rg IS NOT NULL, y.date IS NULL, y.date, g.id) AS number
                 FROM track t JOIN recording c ON c.id = t.recording
                 JOIN medium m ON m.id = t.medium JOIN release r ON r.id = m.release JOIN release_group g ON g.id = r.rg
-                LEFT JOIN first_year y ON y.release = r.id
+                LEFT JOIN first_date y ON y.release = r.id
                 LEFT JOIN (SELECT DISTINCT rg FROM release_group_secondary_type_join) x ON x.rg = g.id)
             WHERE number = 1;
         -- One song per artist and title, unless the base index has it already, as a new compilation's songs mostly are.
+        -- min() picks the recording: a DJ mix's excerpt of the song only where there is no other.
         CREATE TABLE new_song AS
-            SELECT r.id AS recording, r.ac, r.name AS title, c.name AS artist, r.length, s.rg, s.year,
-                   coalesce(l.listeners, 0) / {TRACK_SHARE} AS listeners, lower(c.name) || char(10) || lower(r.name) AS song
+            SELECT r.id AS recording, r.ac, r.name AS title, c.name AS artist, r.length, s.rg, {stored_date("s.date")} AS date,
+                   coalesce(l.listeners, 0) / {TRACK_SHARE} AS listeners, lower(c.name) || char(10) || lower(r.name) AS song,
+                   min(s.rg IN (SELECT j.rg FROM release_group_secondary_type_join j JOIN release_group_secondary_type t ON t.id = j.st
+                                WHERE t.name = 'DJ-mix')) AS excerpt
             FROM recording r JOIN artist_credit c ON c.id = r.ac JOIN song_album s ON s.recording = r.id
             LEFT JOIN credit_listeners l ON l.ac = r.ac
             GROUP BY lower(c.name), lower(r.name);
@@ -158,11 +162,11 @@ def rank(db):
             WHERE a.id > (SELECT max(id) FROM known_artist)
             AND a.id IN (SELECT artist FROM artist_credit_name WHERE ac IN (SELECT ac FROM new_album UNION SELECT ac FROM new_song));
     """)
-    covers = album_covers(db, os.path.join(work, "caa", "mbdump"), "release", "first_year", "release_group",
+    covers = album_covers(db, os.path.join(work, "caa", "mbdump"), "release", "first_date", "release_group",
                           {id for (id,) in db.execute("SELECT id FROM release")})
     urls = deezer_urls(mbdump)
     load(db, "artist_deezer", "id INTEGER PRIMARY KEY, deezer INT", artist_deezer(mbdump, urls).items())
-    links = album_deezer(db, mbdump, urls, "release", "first_year", "release_group")
+    links = album_deezer(db, mbdump, urls, "release", "first_date", "release_group")
     log(f"new album covers: {covers:,}, Deezer links: {links:,}")
     log(f"new albums, songs and artists: {[db.execute(f'SELECT count(*) FROM new_{kind}').fetchone()[0] for kind in ('album', 'song', 'artist')]}")
 
@@ -175,8 +179,8 @@ def pack(staged, path):
             GROUP BY artist ORDER BY max(listeners) DESC;
         CREATE INDEX credit_name ON credit(name);
         INSERT INTO album_type SELECT id, name FROM s.release_group_primary_type;
-        INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image, deezer)
-            SELECT a.title, c.id, a.year, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners,
+        INSERT INTO album (title, credit, date, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image, deezer)
+            SELECT a.title, c.id, a.date, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners,
                    unhex(replace(a.gid, '-', '')), unhex(replace(v.release, '-', '')), v.image, z.deezer
             FROM s.new_album a JOIN credit c ON c.name = a.artist LEFT JOIN s.album_cover v ON v.mbid = a.gid
             LEFT JOIN s.album_deezer z ON z.mbid = a.gid
@@ -185,8 +189,8 @@ def pack(staged, path):
             SELECT a.name, a.comment, 0, unhex(replace(a.gid, '-', '')), d.deezer
             FROM s.new_artist a LEFT JOIN s.artist_deezer d ON d.id = a.id ORDER BY a.id;
         CREATE INDEX album_mbid ON album(mbid);
-        INSERT INTO track (title, credit, year, album, length, shorter, longer, listeners)
-            SELECT t.title, c.id, t.year, al.rank, round(t.length / 1000.0), 0, 0, t.listeners
+        INSERT INTO track (title, credit, date, album, length, shorter, longer, listeners)
+            SELECT t.title, c.id, t.date, al.rank, round(t.length / 1000.0), 0, 0, t.listeners
             FROM s.new_song t JOIN credit c ON c.name = t.artist
             LEFT JOIN s.release_group g ON g.id = t.rg LEFT JOIN album al ON al.mbid = unhex(replace(g.gid, '-', ''))
             ORDER BY t.listeners DESC, t.recording;

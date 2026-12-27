@@ -8,7 +8,17 @@ import os, sqlite3, time
 
 from fold import search_text
 
-FORMAT = 4
+FORMAT = 5
+# A dump's date columns as one number that sorts, YYYYMMDD. An unknown month or day is 99 while the first of several
+# dates is picked, so that a more exact one comes first, as MusicBrainz picks it.
+SORTED_DATE = "year * 10000 + coalesce(month * 100 + coalesce(day, 99), 9999)"
+
+
+def stored_date(date):
+    """SQL for a date as the files have it, from one of SORTED_DATE: an unknown month or day is 00."""
+    return f"{date} - ({date} % 100 = 99) * 99 - ({date} / 100 % 100 = 99) * 9900"
+
+
 # The two- and three-letter prefix indexes keep short prefixes fast.
 FTS = "fts5(text, content='', tokenize='unicode61 remove_diacritics 2', detail=none, columnsize=0, prefix='2 3')"
 SCHEMA = """
@@ -16,14 +26,16 @@ SCHEMA = """
     CREATE TABLE credit (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
     -- MusicBrainz's primary types by number; secondary types, such as Live+Compilation, by name.
     CREATE TABLE album_type (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-    CREATE TABLE album (rank INTEGER PRIMARY KEY, title TEXT NOT NULL, credit INT NOT NULL, year INT,
-        type INT, secondary TEXT, bootleg INT NOT NULL, min_tracks INT, max_tracks INT, listeners INT NOT NULL, mbid BLOB NOT NULL,
+    -- An album's or track's date is when it first came out, as YYYYMMDD with 00 for an unknown month or day.
+    -- Sockseek 4.0 reads the year, which takes no space.
+    CREATE TABLE album (rank INTEGER PRIMARY KEY, title TEXT NOT NULL, credit INT NOT NULL, date INT,
+        year INT AS (date / 10000), type INT, secondary TEXT, bootleg INT NOT NULL, min_tracks INT, max_tracks INT, listeners INT NOT NULL, mbid BLOB NOT NULL,
         -- The front cover's release and image in the Cover Art Archive, and the album on Deezer, when known.
         cover_release BLOB, cover_image INT, deezer INT);
     -- An artist's MBID and Deezer artist find its picture.
     CREATE TABLE artist (rank INTEGER PRIMARY KEY, name TEXT NOT NULL, comment TEXT, listeners INT NOT NULL, mbid BLOB, deezer INT);
     -- A track's usual length in seconds, and how much shorter and longer its common recordings run; album is the album's rank.
-    CREATE TABLE track (rank INTEGER PRIMARY KEY, title TEXT NOT NULL, credit INT NOT NULL, year INT, album INT,
+    CREATE TABLE track (rank INTEGER PRIMARY KEY, title TEXT NOT NULL, credit INT NOT NULL, date INT, year INT AS (date / 10000), album INT,
         length INT, shorter INT, longer INT, listeners INT NOT NULL);
 """
 # relations.db: which of index.db's and long-tail.db's rows belong together. It names a row of either by a
@@ -87,12 +99,14 @@ def finish(db, path):
 
 # Each check's query counts the rows it doubts. Structural ones allow none. The others allow a few odd entries,
 # as MusicBrainz has some, but fail when a misread column spoils many: (query, share of rows allowed, problem).
+IMPLAUSIBLE_DATE = ("date IS NOT NULL AND (date / 10000 NOT BETWEEN 1800 AND CAST(strftime('%Y') AS INT) + 2 "
+                    "OR date / 100 % 100 > 12 OR date % 100 > 31)")
 CHECKS = {
     "album": [
         ("title = '' OR length(mbid) != 16 OR credit NOT IN (SELECT id FROM credit) OR listeners < 0", 0, "albums without a title, MBID or credit"),
         ("type IS NOT NULL AND type NOT IN (SELECT id FROM album_type)", 0, "albums of an unknown type"),
         ("min_tracks > max_tracks OR cover_release IS NOT NULL AND length(cover_release) != 16 OR deezer <= 0", 0, "albums with impossible track counts or cover links"),
-        ("year IS NOT NULL AND year NOT BETWEEN 1800 AND CAST(strftime('%Y') AS INT) + 2", 0.001, "albums with implausible years"),
+        (IMPLAUSIBLE_DATE, 0.001, "albums with implausible dates"),
         ("max_tracks > 500", 0.001, "albums with implausible track counts"),
     ],
     "artist": [
@@ -101,7 +115,7 @@ CHECKS = {
     "track": [
         ("title = '' OR credit NOT IN (SELECT id FROM credit) OR album IS NOT NULL AND album NOT IN (SELECT rank FROM album) OR listeners < 0",
          0, "tracks without a title or credit, or with a missing album"),
-        ("year IS NOT NULL AND year NOT BETWEEN 1800 AND CAST(strftime('%Y') AS INT) + 2", 0.001, "tracks with implausible years"),
+        (IMPLAUSIBLE_DATE, 0.001, "tracks with implausible dates"),
         ("length IS NOT NULL AND length NOT BETWEEN 1 AND 6 * 3600 OR shorter < 0 OR longer < 0", 0.001, "tracks with implausible lengths"),
     ],
 }
@@ -114,7 +128,7 @@ def check(path):
     expected.executescript(SCHEMA)
     problems = []
     for (table,) in expected.execute("SELECT name FROM sqlite_schema WHERE type = 'table'"):
-        columns = lambda source: source.execute(f"SELECT name, type, \"notnull\" FROM pragma_table_info('{table}')").fetchall()
+        columns = lambda source: source.execute(f"SELECT name, type, \"notnull\" FROM pragma_table_xinfo('{table}')").fetchall()
         if columns(db) != columns(expected):
             problems.append(f"{table} has columns {columns(db)}, where the layout has {columns(expected)}")
     if problems:

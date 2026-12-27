@@ -29,9 +29,9 @@ def artist_deezer(mbdump, urls):
     return found
 
 
-def album_deezer(db, mbdump, urls, releases, years, groups):
+def album_deezer(db, mbdump, urls, releases, dates, groups):
     """Creates album_deezer(mbid, deezer) in db: the album's own link, else its earliest linked release's. The tables
-    named are releases(id, rg), years(release, year) and groups(id, gid)."""
+    named are releases(id, rg), dates(release, date) and groups(id, gid)."""
     db.executescript("""
         DROP TABLE IF EXISTS album_deezer;
         CREATE TEMP TABLE release_deezer (release INT, album INT);
@@ -43,11 +43,11 @@ def album_deezer(db, mbdump, urls, releases, years, groups):
         CREATE TABLE album_deezer (mbid TEXT PRIMARY KEY, deezer INT NOT NULL) WITHOUT ROWID;
         INSERT INTO album_deezer
             SELECT g.gid, d.album FROM (
-                SELECT rg, album, row_number() OVER (PARTITION BY rg ORDER BY preference, year IS NULL, year, album) AS number FROM (
-                    SELECT rg, album, 0 AS preference, NULL AS year FROM group_deezer
+                SELECT rg, album, row_number() OVER (PARTITION BY rg ORDER BY preference, date IS NULL, date, album) AS number FROM (
+                    SELECT rg, album, 0 AS preference, NULL AS date FROM group_deezer
                     UNION ALL
-                    SELECT r.rg, d.album, 1, y.year FROM release_deezer d
-                    JOIN {releases} r ON r.id = d.release LEFT JOIN {years} y ON y.release = r.id)) d
+                    SELECT r.rg, d.album, 1, y.date FROM release_deezer d
+                    JOIN {releases} r ON r.id = d.release LEFT JOIN {dates} y ON y.release = r.id)) d
             JOIN {groups} g ON g.id = d.rg
             WHERE d.number = 1;
     """)

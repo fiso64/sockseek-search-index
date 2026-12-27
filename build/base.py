@@ -17,7 +17,7 @@ import layout
 from covers import album_covers
 from deezer import album_deezer, artist_deezer, deezer_urls
 from dump import rows
-from layout import log
+from layout import SORTED_DATE, log, stored_date
 from names import album_labels, artist_aliases, song_writers
 
 MIN_TRACK_LISTENERS = 10
@@ -35,8 +35,8 @@ STAGED = {
     "release_group_secondary_type": ([0, 1], "id INTEGER PRIMARY KEY, name TEXT"),
     "release_group_secondary_type_join": ([0, 1], "rg INT, st INT"),
     "release": ([0, 4, 5], "id INTEGER PRIMARY KEY, rg INT, status INT"),
-    "release_country": ([0, 2], "release INT, year INT"),
-    "release_unknown_country": ([0, 1], "release INT, year INT"),
+    "release_country": ([0, 2, 3, 4], "release INT, year INT, month INT, day INT"),
+    "release_unknown_country": ([0, 1, 2, 3], "release INT, year INT, month INT, day INT"),
     "medium": ([0, 1, 7, 2], "id INTEGER PRIMARY KEY, release INT, track_count INT, position INT"),
     "track": ([2, 3, 4], "recording INT, medium INT, position INT"),
     "recording": ([0, 1, 2, 3, 4, 8], "id INTEGER PRIMARY KEY, gid TEXT, name TEXT, ac INT, length INT, video INT"),
@@ -50,11 +50,11 @@ STAGED = {
     "l_artist_work": ([1, 2, 3], "link INT, artist INT, work INT"),
 }
 
-# The year a release first came out, in any country.
-RELEASE_YEAR = """CREATE TEMP TABLE release_year AS
-            SELECT release, min(year) AS year FROM (SELECT * FROM s.release_country UNION ALL SELECT * FROM s.release_unknown_country)
+# The date a release first came out, in any country, as layout.SORTED_DATE.
+RELEASE_DATE = f"""CREATE TEMP TABLE release_date AS
+            SELECT release, min({SORTED_DATE}) AS date FROM (SELECT * FROM s.release_country UNION ALL SELECT * FROM s.release_unknown_country)
             WHERE year IS NOT NULL GROUP BY release;
-        CREATE INDEX temp.release_year_release ON release_year(release);"""
+        CREATE INDEX temp.release_date_release ON release_date(release);"""
 
 
 def connect(name, fresh=True):
@@ -116,11 +116,11 @@ def albums():
     db = connect("albums.db")
     db.executescript(f"""
         CREATE TEMP TABLE release_tracks AS SELECT release, sum(track_count) AS tracks FROM s.medium GROUP BY release;
-        {RELEASE_YEAR}
+        {RELEASE_DATE}
         -- A group is a bootleg when all its releases are (status 3).
         CREATE TEMP TABLE rg_stats AS
-            SELECT r.rg, count(*) AS releases, min(y.year) AS year, min(coalesce(r.status, 0) = 3) AS bootleg_only
-            FROM s.release r LEFT JOIN release_year y ON y.release = r.id GROUP BY r.rg;
+            SELECT r.rg, count(*) AS releases, min(y.date) AS date, min(coalesce(r.status, 0) = 3) AS bootleg_only
+            FROM s.release r LEFT JOIN release_date y ON y.release = r.id GROUP BY r.rg;
         CREATE TEMP TABLE counts AS
             SELECT r.rg, t.tracks, count(*) AS n FROM s.release r JOIN release_tracks t ON t.release = r.id GROUP BY r.rg, t.tracks;
         -- The span of the track counts that at least a tenth of the group's releases share,
@@ -135,10 +135,10 @@ def albums():
             FROM s.release_group_secondary_type_join j JOIN s.release_group_secondary_type t ON t.id = j.st GROUP BY j.rg;
         CREATE TEMP TABLE rg_labels AS {album_labels("s.")};
         CREATE INDEX temp.rg_labels_rg ON rg_labels(rg);
-        CREATE TABLE album (rank INTEGER PRIMARY KEY, mbid TEXT, title TEXT, artist TEXT, type INT, secondary TEXT, bootleg INT, year INT,
+        CREATE TABLE album (rank INTEGER PRIMARY KEY, mbid TEXT, title TEXT, artist TEXT, type INT, secondary TEXT, bootleg INT, date INT,
                             listeners INT, releases INT, min_tracks INT, max_tracks INT, labels TEXT);
-        INSERT INTO album (mbid, title, artist, type, secondary, bootleg, year, listeners, releases, min_tracks, max_tracks, labels)
-            SELECT g.gid, g.name, a.name, g.type, x.secondary, st.bootleg_only, st.year, coalesce(l.listeners, 0), st.releases, t.min_tracks, t.max_tracks,
+        INSERT INTO album (mbid, title, artist, type, secondary, bootleg, date, listeners, releases, min_tracks, max_tracks, labels)
+            SELECT g.gid, g.name, a.name, g.type, x.secondary, st.bootleg_only, {stored_date("st.date")}, coalesce(l.listeners, 0), st.releases, t.min_tracks, t.max_tracks,
                    n.names
             FROM s.release_group g
             JOIN s.artist_credit a ON a.id = g.ac
@@ -157,24 +157,33 @@ def albums():
 def tracks():
     db = connect("tracks.db")
     steps(db, f"""
-        CREATE TEMP TABLE uses AS SELECT recording, count(*) AS n FROM s.track GROUP BY recording;
+        CREATE TEMP TABLE mix_medium (id INTEGER PRIMARY KEY);
+        INSERT INTO mix_medium SELECT m.id FROM s.release_group_secondary_type t JOIN s.release_group_secondary_type_join j ON j.st = t.id
+            JOIN s.release r ON r.rg = j.rg JOIN s.medium m ON m.release = r.id WHERE t.name = 'DJ-mix' ORDER BY 1;
+        -- A recording only DJ mixes have is an excerpt of the song. NOT INDEXED reads the table in its own order.
+        CREATE TEMP TABLE uses AS
+            SELECT recording, count(*) AS n, min(medium IN (SELECT id FROM mix_medium)) AS excerpt FROM s.track NOT INDEXED GROUP BY recording;
         CREATE TEMP TABLE candidates AS
             SELECT r.id AS recording, r.name AS title, a.name AS artist, r.length, coalesce(l.listeners, 0) AS listeners, coalesce(u.n, 0) AS uses,
-                   lower(a.name) || char(10) || lower(r.name) AS song
+                   coalesce(u.excerpt, 0) AS excerpt, lower(a.name) || char(10) || lower(r.name) AS song
             FROM s.recording r JOIN s.artist_credit a ON a.id = r.ac
             LEFT JOIN uses u ON u.recording = r.id LEFT JOIN s.recording_listeners l ON l.id = r.id
             WHERE r.video = 'f';
+        -- A song's leader is its best known recording, an excerpt only where there is no other. Plays of the song are
+        -- often counted for the excerpt, so the song is as well known as the best known of them all.
         CREATE TEMP TABLE songs AS
-            SELECT song, recording, title, artist, length, listeners, total FROM (
-                SELECT song, recording, title, artist, length, max(listeners * 1000000 + uses) AS lead, listeners, sum(uses) AS total
-                FROM candidates GROUP BY song);
+            SELECT song, recording, title, artist, length, excerpt, listeners, known, total FROM (
+                SELECT *, row_number() OVER same AS number, max(listeners) OVER same AS known, sum(uses) OVER same AS total FROM candidates
+                WINDOW same AS (PARTITION BY song ORDER BY excerpt, listeners DESC, uses DESC, recording
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+            WHERE number = 1;
         CREATE INDEX temp.songs_song ON songs(song);
         -- The span of lengths among recordings with at least a tenth of the leader's listeners,
-        -- such as a remaster's: a radio edit nobody plays does not widen it.
+        -- such as a remaster's: a radio edit nobody plays does not widen it, nor does an excerpt.
         CREATE TEMP TABLE spans AS
             SELECT c.song, min(c.length) AS min_length, max(c.length) AS max_length
             FROM candidates c JOIN songs t ON t.song = c.song
-            WHERE c.listeners > 0 AND c.listeners * 10 >= t.listeners AND c.length IS NOT NULL GROUP BY c.song;
+            WHERE c.listeners > 0 AND c.listeners * 10 >= t.listeners AND c.excerpt = t.excerpt AND c.length IS NOT NULL GROUP BY c.song;
         CREATE INDEX temp.spans_song ON spans(song);
         -- Who wrote the song, as any of its recordings credits them.
         CREATE TEMP TABLE writers AS {song_writers("s.", "candidates")};
@@ -182,37 +191,37 @@ def tracks():
         -- A recording belongs to every release it appears on: a song dates from the first of them,
         -- and its album is the one it first came out on, an official studio album where there is one.
         -- A release of the song's own artists comes before anyone else's: a single before the
-        -- compilation that later took the song up.
-        {RELEASE_YEAR}
+        -- compilation that later took the song up. A bootleg (status 3) comes after everything else.
+        {RELEASE_DATE}
         CREATE TEMP TABLE leader_release AS
             SELECT DISTINCT t.recording, m.release FROM s.track t JOIN s.medium m ON m.id = t.medium
             WHERE t.recording IN (SELECT recording FROM songs);
-        CREATE TEMP TABLE recording_year AS
-            SELECT l.recording, min(y.year) AS year FROM leader_release l JOIN release_year y ON y.release = l.release GROUP BY l.recording;
-        CREATE INDEX temp.recording_year_recording ON recording_year(recording);
+        CREATE TEMP TABLE recording_date AS
+            SELECT l.recording, min(y.date) AS date FROM leader_release l JOIN release_date y ON y.release = l.release GROUP BY l.recording;
+        CREATE INDEX temp.recording_date_recording ON recording_date(recording);
         CREATE TEMP TABLE rg_secondary AS SELECT DISTINCT rg FROM s.release_group_secondary_type_join;
         CREATE INDEX temp.rg_secondary_rg ON rg_secondary(rg);
         CREATE TEMP TABLE recording_album AS
             SELECT recording, gid FROM (
-                SELECT l.recording, g.gid, row_number() OVER (PARTITION BY l.recording ORDER BY
+                SELECT l.recording, g.gid, row_number() OVER (PARTITION BY l.recording ORDER BY coalesce(r.status, 0) = 3,
                     g.ac != c.ac AND NOT EXISTS (SELECT 1 FROM s.artist_credit_name mine JOIN s.artist_credit_name theirs
                         ON theirs.ac = g.ac AND theirs.artist = mine.artist WHERE mine.ac = c.ac),
                     coalesce(r.status, 0) != 1, CASE g.type WHEN 1 THEN 0 WHEN 3 THEN 1 WHEN 2 THEN 2 ELSE 3 END,
-                    x.rg IS NOT NULL, y.year IS NULL, y.year, g.id) AS number
+                    x.rg IS NOT NULL, y.date IS NULL, y.date, g.id) AS number
                 FROM leader_release l JOIN s.recording c ON c.id = l.recording
                 JOIN s.release r ON r.id = l.release JOIN s.release_group g ON g.id = r.rg
-                LEFT JOIN release_year y ON y.release = l.release LEFT JOIN rg_secondary x ON x.rg = g.id)
+                LEFT JOIN release_date y ON y.release = l.release LEFT JOIN rg_secondary x ON x.rg = g.id)
             WHERE number = 1;
         CREATE INDEX temp.recording_album_recording ON recording_album(recording);
-        CREATE TABLE track (rank INTEGER PRIMARY KEY, title TEXT, artist TEXT, year INT, length INT, min_length INT, max_length INT,
+        CREATE TABLE track (rank INTEGER PRIMARY KEY, title TEXT, artist TEXT, date INT, length INT, min_length INT, max_length INT,
                             listeners INT, uses INT, recording INT, album TEXT, writers TEXT);
-        -- One row per artist and title; its best-known recording gives spelling and length.
-        -- Listeners of separate recordings may overlap, so the song takes its leader's count.
-        INSERT INTO track (title, artist, year, length, min_length, max_length, listeners, uses, recording, album, writers)
-            SELECT t.title, t.artist, ry.year, t.length, p.min_length, p.max_length, t.listeners, t.total, t.recording, ra.gid, w.names
-            FROM songs t LEFT JOIN spans p ON p.song = t.song LEFT JOIN recording_year ry ON ry.recording = t.recording
+        -- One row per artist and title; its leader gives spelling and length.
+        -- Listeners of separate recordings may overlap, so the song takes the highest count, not their sum.
+        INSERT INTO track (title, artist, date, length, min_length, max_length, listeners, uses, recording, album, writers)
+            SELECT t.title, t.artist, {stored_date("ry.date")}, t.length, p.min_length, p.max_length, t.known, t.total, t.recording, ra.gid, w.names
+            FROM songs t LEFT JOIN spans p ON p.song = t.song LEFT JOIN recording_date ry ON ry.recording = t.recording
             LEFT JOIN recording_album ra ON ra.recording = t.recording LEFT JOIN writers w ON w.song = t.song
-            ORDER BY t.listeners DESC, t.total DESC;
+            ORDER BY t.known DESC, t.total DESC;
         -- Every recording's song, for listing what is on an album.
         CREATE INDEX track_recording ON track(recording);
         CREATE TABLE recording_track (recording INTEGER PRIMARY KEY, track INT NOT NULL);
@@ -265,16 +274,16 @@ def covers():
     db = connect("albums.db", fresh=False)
     db.execute("CREATE TEMP TABLE release_gid (id INTEGER PRIMARY KEY, rg INT, gid TEXT)")
     db.executemany("INSERT INTO release_gid VALUES (?, ?, ?)", rows(os.path.join(MBDUMP, "release"), [0, 4, 1]))
-    db.executescript(RELEASE_YEAR)
-    count = album_covers(db, os.path.join(WORK, "caa", "mbdump"), "release_gid", "release_year", "s.release_group")
+    db.executescript(RELEASE_DATE)
+    count = album_covers(db, os.path.join(WORK, "caa", "mbdump"), "release_gid", "release_date", "s.release_group")
     db.commit()
     log(f"album covers: {count:,}")
 
 
 def deezer():
     db = connect("albums.db", fresh=False)
-    db.executescript(RELEASE_YEAR)
-    count = album_deezer(db, MBDUMP, deezer_urls(MBDUMP), "s.release", "release_year", "s.release_group")
+    db.executescript(RELEASE_DATE)
+    count = album_deezer(db, MBDUMP, deezer_urls(MBDUMP), "s.release", "release_date", "s.release_group")
     db.commit()
     log(f"albums with a Deezer link: {count:,}")
 
@@ -343,8 +352,8 @@ def tier(name, tracks_where, others_where):
         CREATE INDEX credit_name ON credit(name);
         INSERT INTO album_type SELECT id, name FROM albums.album_type;
     """)
-    album = """INSERT INTO album (title, credit, year, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image, deezer)
-            SELECT a.title, c.id, a.year, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners,
+    album = """INSERT INTO album (title, credit, date, type, secondary, bootleg, min_tracks, max_tracks, listeners, mbid, cover_release, cover_image, deezer)
+            SELECT a.title, c.id, a.date, a.type, a.secondary, a.bootleg, a.min_tracks, a.max_tracks, a.listeners,
                    unhex(replace(a.mbid, '-', '')), unhex(replace(v.release, '-', '')), v.image, z.deezer
             FROM albums.album a JOIN credit c ON c.name = a.artist LEFT JOIN albums.album_cover v ON v.mbid = a.mbid
             LEFT JOIN albums.album_deezer z ON z.mbid = a.mbid"""
@@ -360,8 +369,8 @@ def tier(name, tracks_where, others_where):
         FROM artists.artist_link l WHERE l.name = artist.name AND l.comment IS artist.comment""")
     log(f"artist pictures: {db.execute('SELECT count(deezer), count(mbid) FROM artist').fetchone()}")
     db.execute("CREATE INDEX album_mbid ON album(mbid)")
-    db.execute(f"""INSERT INTO track (title, credit, year, album, length, shorter, longer, listeners)
-        SELECT t.title, c.id, t.year, al.rank, round(t.length / 1000.0),
+    db.execute(f"""INSERT INTO track (title, credit, date, album, length, shorter, longer, listeners)
+        SELECT t.title, c.id, t.date, al.rank, round(t.length / 1000.0),
                round(t.length / 1000.0) - round(t.min_length / 1000.0), round(t.max_length / 1000.0) - round(t.length / 1000.0),
                t.listeners
         FROM (SELECT * FROM tracks.track WHERE {tracks_where}) t JOIN credit c ON c.name = t.artist
